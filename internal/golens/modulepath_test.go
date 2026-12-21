@@ -17,7 +17,7 @@ import (
 // the OTLP service name) intentionally keep the old name and are not checked.
 const (
 	legacyModulePath    = "golens"
-	canonicalModulePath = "github.com/GoLens-Project/golens-metrics"
+	canonicalModulePath = "github.com/daedalus-garage/eyes"
 )
 
 // modulePath reads the module directive from go.mod in the repository root.

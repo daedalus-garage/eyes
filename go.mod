@@ -1,4 +1,4 @@
-module github.com/GoLens-Project/golens-metrics
+module github.com/daedalus-garage/eyes
 
 go 1.22
 

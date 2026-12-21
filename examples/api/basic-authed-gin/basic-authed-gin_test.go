@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	golens "github.com/GoLens-Project/golens-metrics"
+	golens "github.com/daedalus-garage/eyes"
 )
 
 // Credentials hardcoded by newEngine (the demo's own basic auth).

@@ -27,7 +27,7 @@ import (
 	"log"
 	"net/http"
 
-	ig "github.com/GoLens-Project/golens-metrics/internal/golens"
+	ig "github.com/daedalus-garage/eyes/internal/golens"
 )
 
 // Version is the library semantic version.

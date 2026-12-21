@@ -20,7 +20,7 @@ import (
 	"syscall"
 	"time"
 
-	golens "github.com/GoLens-Project/golens-metrics"
+	golens "github.com/daedalus-garage/eyes"
 )
 
 func main() {

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	golens "github.com/GoLens-Project/golens-metrics"
+	golens "github.com/daedalus-garage/eyes"
 )
 
 // newTestRegistry builds an in-memory registry with the dashboard UI enabled —

@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	golens "github.com/GoLens-Project/golens-metrics"
+	golens "github.com/daedalus-garage/eyes"
 )
 
 // The demo token handed to newEngine by these tests.

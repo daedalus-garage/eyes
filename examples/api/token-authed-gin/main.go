@@ -51,7 +51,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 
-	golens "github.com/GoLens-Project/golens-metrics"
+	golens "github.com/daedalus-garage/eyes"
 )
 
 const (

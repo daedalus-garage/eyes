@@ -73,29 +73,12 @@ mutate: mutate-go mutate-js
 ## ci: run the full CI pipeline locally (build → vet → tidy-check → lint → race tests)
 ci: build vet tidy-check lint test-race
 
-## example: build all example servers
-example:
-	go build -o bin/stdlibmux ./examples/api/stdlibmux
-	go build -o bin/gin ./examples/api/gin
-	go build -o bin/basic-authed-gin ./examples/api/basic-authed-gin
-	go build -o bin/token-authed-gin ./examples/api/token-authed-gin
-
-## run-stdlib: build and run the stdlib mux example
-run-stdlib: example
-	./bin/stdlibmux
-
-## run-gin: build and run the gin example
-run-gin: example
-	./bin/gin
-
-## run-basic-authed-gin: build and run the basic-auth gin example
-run-basic-authed-gin: example
-	./bin/basic-authed-gin
-
-## run-token-authed-gin: build and run the api-token gin example
-run-token-authed-gin: example
-	./bin/token-authed-gin
-
 ## clean: remove build artifacts
 clean:
 	rm -rf bin coverage.out *.db stdlibmux gin
+
+example-api:
+	go run examples/api/gin/main.go
+
+example-req:
+	go run examples/requests/main.go

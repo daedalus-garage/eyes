@@ -26,8 +26,8 @@ type AlertTemplate struct {
 // config or select them from the UI.
 var DefaultAlertTemplates = []AlertTemplate{
 	{
-		ID:   "minimal",
-		Name: "Minimal",
+		ID:      "minimal",
+		Name:    "Minimal",
 		Subject: `[{{.ProjectName}}] Alert: {{.RuleName}}`,
 		Body: `Alert: {{.RuleName}}
 Metric: {{.Metric}}
@@ -35,8 +35,8 @@ Value: {{.Value}} {{.ConditionLabel}} {{.Threshold}}
 Fired at: {{.FiredAt}}`,
 	},
 	{
-		ID:   "html-default",
-		Name: "HTML Default",
+		ID:      "html-default",
+		Name:    "HTML Default",
 		Subject: `[{{.ProjectName}}] {{.RuleName}} — {{.Metric}} {{.ConditionLabel}} {{.Threshold}}`,
 		Body: `<div style="font-family:system-ui,sans-serif;max-width:480px;margin:0 auto;padding:24px;">
   <h2 style="margin:0 0 8px;color:#ef4444;">⚠ Alert Fired</h2>
@@ -50,8 +50,8 @@ Fired at: {{.FiredAt}}`,
 </div>`,
 	},
 	{
-		ID:   "html-detailed",
-		Name: "HTML Detailed",
+		ID:      "html-detailed",
+		Name:    "HTML Detailed",
 		Subject: `[ALERT] {{.RuleName}} triggered on {{.Metric}}`,
 		Body: `<!DOCTYPE html>
 <html><head><meta charset="utf-8"></head>

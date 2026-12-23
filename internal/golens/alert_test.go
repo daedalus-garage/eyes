@@ -828,10 +828,10 @@ func TestAlertsConfigDefaults(t *testing.T) {
 
 func TestAlertRuleUnmarshalJSON(t *testing.T) {
 	tests := []struct {
-		name     string
-		json     string
-		want     AlertRule
-		wantErr  bool
+		name    string
+		json    string
+		want    AlertRule
+		wantErr bool
 	}{
 		{
 			name: "string duration",
@@ -1518,13 +1518,13 @@ func TestNewLogNotifier(t *testing.T) {
 func TestLogNotifierSend(t *testing.T) {
 	notifier := NewLogNotifier()
 	msg := EmailMessage{
-		To:       []string{"test@example.com"},
-		CC:       []string{"cc@example.com"},
-		BCC:      []string{"bcc@example.com"},
-		ReplyTo:  []string{"reply@example.com"},
-		Subject:  "Test Subject",
-		Body:     "Test Body\nLine 2",
-		IsHTML:   true,
+		To:      []string{"test@example.com"},
+		CC:      []string{"cc@example.com"},
+		BCC:     []string{"bcc@example.com"},
+		ReplyTo: []string{"reply@example.com"},
+		Subject: "Test Subject",
+		Body:    "Test Body\nLine 2",
+		IsHTML:  true,
 	}
 
 	err := notifier.Send(context.Background(), msg)

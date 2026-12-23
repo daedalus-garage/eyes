@@ -58,13 +58,15 @@ func (r *Registry) embedKind(w http.ResponseWriter, req *http.Request, kind, id 
 }
 
 // embedSection resolves a section embed: the section subtree, all snapshots.
+// Legacy chart composites expand into their units, but units placed nowhere
+// are not appended here — an embed shows exactly what the layout places.
 func (r *Registry) embedSection(w http.ResponseWriter, req *http.Request, id string) ([]DashboardSection, []MetricSnapshot, cardOptions, bool) {
 	secs := r.filterSectionSubtree(id)
 	if len(secs) == 0 {
 		http.NotFound(w, req)
 		return nil, nil, cardOptions{}, false
 	}
-	return secs, r.Snapshots(), r.cardOptions(), true
+	return r.expandSections(secs, false), r.Snapshots(), r.cardOptions(), true
 }
 
 // embedChart resolves a chart embed: the pinned panel's metric rendered as
@@ -94,16 +96,19 @@ func (r *Registry) embedChart(w http.ResponseWriter, req *http.Request, id strin
 	return secs, nil, opts, true
 }
 
-// embedBlock resolves a well-known block embed: a single-item band, all
-// snapshots. Unknown block ids 404.
+// embedBlock resolves a well-known block or chart-unit embed: a single-item
+// band, all snapshots. Legacy chart composites expand into their units, so a
+// block embed of "histogram" renders every current histogram chart. Unknown
+// ids 404.
 func (r *Registry) embedBlock(w http.ResponseWriter, req *http.Request, id string) ([]DashboardSection, []MetricSnapshot, cardOptions, bool) {
-	if !wellKnownBlocks[id] {
+	if !wellKnownBlocks[id] && unitIDKind(id) == "" {
 		http.NotFound(w, req)
 		return nil, nil, cardOptions{}, false
 	}
 	secs := []DashboardSection{
 		{ID: "embed-block", Name: blockDisplayName(id), Items: []DashboardSectionItem{{ID: id}}},
 	}
+	secs = r.expandSections(secs, false)
 	return secs, r.Snapshots(), r.cardOptions(), true
 }
 
@@ -156,21 +161,35 @@ func (r *Registry) findPanelByID(d *DashboardConfig, id string) *DashboardPanel 
 	return nil
 }
 
-// blockDisplayName returns the human-readable name for a well-known block id.
+// blockDisplayNames are the human-readable names for the well-known block
+// and runtime-unit ids; hist and ep units derive theirs from the id.
+var blockDisplayNames = map[string]string{
+	BlockRuntimeHealth: "Runtime Health",
+	BlockHistogram:     "Histogram Time-Series",
+	BlockHooks:         "Hooks",
+	BlockAllMetrics:    "All Metrics",
+	BlockEndpoints:     "Endpoint Latency",
+	BlockInternals:     "Internals",
+	UnitRTMemory:       "Memory Overview",
+	UnitRTCPU:          "CPU Usage",
+	UnitRTGoroutines:   "App Goroutines",
+	UnitIntSeries:      "Total Series",
+	UnitIntDropped:     "Total Dropped",
+	UnitIntCap:         "Series Cap",
+	UnitIntCardTable:   "Per-Metric Cardinality",
+}
+
+// blockDisplayName returns the human-readable name for a well-known block id
+// or chart unit id.
 func blockDisplayName(id string) string {
-	switch id {
-	case BlockRuntimeHealth:
-		return "Runtime Health"
-	case BlockHistogram:
-		return "Histogram Time-Series"
-	case BlockHooks:
-		return "Hooks"
-	case BlockAllMetrics:
-		return "All Metrics"
-	case BlockEndpoints:
-		return "Endpoint Latency"
-	case BlockInternals:
-		return "Internals"
+	if name, ok := blockDisplayNames[id]; ok {
+		return name
+	}
+	if unitIDKind(id) == "hist" {
+		return strings.TrimPrefix(id, UnitHistPrefix)
+	}
+	if method, path, ok := parseEPUnitID(id); ok {
+		return method + " " + path
 	}
 	return id
 }

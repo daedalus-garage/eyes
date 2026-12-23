@@ -51,8 +51,8 @@ func TestMountUIRegistersRoutes(t *testing.T) {
 	if !strings.Contains(body, "hx-trigger") {
 		t.Error("HTMX polling trigger missing")
 	}
-	if !strings.Contains(body, "grid-cards") {
-		t.Error("responsive card grid missing")
+	if !strings.Contains(body, "stat-tile") {
+		t.Error("responsive stat tiles missing")
 	}
 	// Accessibility floor of the shell: the toast announces changes and the
 	// search input is labeled (it has no visible label element).
@@ -66,15 +66,15 @@ func TestMountUIRegistersRoutes(t *testing.T) {
 	// This test doesn't make HTTP requests, so we just check the basic UI structure
 }
 
-// Every reorderable surface (All Metrics, Hooks, Endpoint Latency, Runtime
-// Health, section blocks, pinned panels) must render keyboard/touch-reachable
-// move buttons and move through the one shared moveCard helper in
-// dashboard.js — not six divergent drag implementations. The cards' pin
-// button is the other header affordance. Pinned-panel slots are client-
-// rendered (makeSlot in dashboard.js), so their buttons are asserted there.
-func TestDashboardSharedReorderPath(t *testing.T) {
+// Reordering is drag-only: no move buttons anywhere (the arrow pairs crossed
+// band boundaries in ways that read as broken), while every reorderable
+// surface (All Metrics, Hooks, section blocks, chart units, pinned slots)
+// keeps drag wiring that persists its arrangement. The cards' pin button is
+// the other header affordance. Pinned-panel slots are client-rendered
+// (makeSlot in dashboard.js), so their wiring is asserted there.
+func TestDashboardReorderIsDragOnly(t *testing.T) {
 	cfg := DefaultConfig()
-	cfg.RuntimeMetrics.Enabled = true // renders the Runtime Health cards
+	cfg.RuntimeMetrics.Enabled = true // renders the runtime chart units
 	r := newTestRegistry(t, cfg)
 	ctx, cancel := context.WithCancel(context.Background())
 	r.Start(ctx)
@@ -95,31 +95,19 @@ func TestDashboardSharedReorderPath(t *testing.T) {
 	}
 	body := rec.Body.String()
 
-	// All Metrics and Hooks share the cards template: move buttons hooked to
-	// the grid entry point on both directions.
-	if !strings.Contains(body, "moveGridCard(this,-1)") || !strings.Contains(body, "moveGridCard(this,1)") {
-		t.Error("All Metrics/Hooks cards missing move buttons")
+	// No move buttons on any surface.
+	for _, gone := range []string{"moveGridCard(", "moveSectionItem(", `"move($event,`, `"move(idx,`} {
+		if strings.Contains(body, gone) {
+			t.Errorf("move button wiring still rendered: %s", gone)
+		}
 	}
-	// Section blocks carry edit-mode move buttons hooked to the section path.
-	if !strings.Contains(body, "moveSectionItem(this,-1)") || !strings.Contains(body, "moveSectionItem(this,1)") {
-		t.Error("section blocks missing move buttons")
+	// No pin buttons either: pinning goes through the add-chart modal, so
+	// the per-card "+" (and its pinCard helper) are gone.
+	if strings.Contains(body, "pinCard(this)") || strings.Contains(body, "pin-add") {
+		t.Error("per-card pin button still rendered")
 	}
-	// Runtime Health cards (Alpine component scope).
-	if !strings.Contains(body, `"move($event,-1)"`) || !strings.Contains(body, `"move($event,1)"`) {
-		t.Error("Runtime Health cards missing move buttons")
-	}
-	// Endpoint Latency cards render through the same markup family.
-	if !strings.Contains(body, `"move(idx,-1)"`) || !strings.Contains(body, `"move(idx,1)"`) {
-		t.Error("Endpoint Latency missing move buttons")
-	}
-	// Move button group class on every server-rendered surface.
-	if !strings.Contains(body, "move-btns") {
-		t.Error("move button group class missing")
-	}
-	// Pin affordance on unpinned cards (hooks cards are hook-scoped, never
-	// pinnable).
-	if !strings.Contains(body, "pinCard(this)") {
-		t.Error("All Metrics cards missing pin button")
+	if !strings.Contains(body, "setCardSize(this)") || !strings.Contains(body, "setBlockSize(this)") {
+		t.Error("size dropdowns missing")
 	}
 
 	js := httptest.NewRecorder()
@@ -128,18 +116,24 @@ func TestDashboardSharedReorderPath(t *testing.T) {
 		t.Fatalf("dashboard.js status = %d", js.Code)
 	}
 	script := js.Body.String()
-	if n := strings.Count(script, "function moveCard("); n != 1 {
-		t.Errorf("dashboard.js defines moveCard %d times, want exactly one shared implementation", n)
+	// The button-era helpers are gone from dashboard.js entirely.
+	for _, gone := range []string{"function moveCard(", "function moveGridCard(", "function moveSectionItem(", "function neighborIndex(", "function pinCard("} {
+		if strings.Contains(script, gone) {
+			t.Errorf("move-button helper still defined: %s", gone)
+		}
 	}
-	// One definition plus the surface entry points calling it (All
-	// Metrics/Hooks grid, section items, endpoints, runtime).
-	if n := strings.Count(script, "moveCard("); n < 5 {
-		t.Errorf("moveCard referenced %d times, want at least 5", n)
-	}
-	// Pinned-panel slots (My Charts) are client-rendered; their move buttons
-	// share the section-item path.
-	if !strings.Contains(script, "moveSectionItem(this,-1)") || !strings.Contains(script, "moveSectionItem(this,1)") {
-		t.Error("pinned-panel slots missing move buttons in dashboard.js")
+	// Drag wiring persists every surface's arrangement.
+	for _, want := range []string{
+		"function initMetricsDnD()",  // All Metrics grid drags
+		"saveOrder(metricNames())",   // grid drop persists the order
+		"function initSectionsDnD()", // blocks/units/slots drag across bands
+		"    persistSectionsFromDOM();\n  });\n}\n\nfunction initSectionsUI()", // dragend persists the layout
+		"    init() { this.setupDnD(); },",                                     // hooks grid drags
+		"saveHookOrder(names)",                                                 // hooks drop persists the order
+	} {
+		if !strings.Contains(script, want) {
+			t.Errorf("dashboard.js missing drag wiring: %s", want)
+		}
 	}
 }
 
@@ -612,7 +606,7 @@ func TestBuildHookCards(t *testing.T) {
 		{Name: "hook_gauge", Type: "gauge", Value: 75, GaugeMax: 100},
 		{Name: "custom_counter", Type: "counter", Value: 5},
 	}
-	cards := buildHookCards(snaps)
+	cards := buildHookCards(snaps, nil)
 	// Only metrics containing "hook" are hook metrics
 	if len(cards) != 2 {
 		t.Fatalf("buildHookCards returned %d cards, want 2", len(cards))
@@ -626,7 +620,7 @@ func TestBuildHookCardsGaugeSmartDefaults(t *testing.T) {
 		{Name: "hook_bytes_cached", Type: "gauge", Value: 2048},
 		{Name: "hook_depth", Type: "gauge", Value: 5},
 	}
-	cards := buildHookCards(snaps)
+	cards := buildHookCards(snaps, nil)
 	if len(cards) != 4 {
 		t.Fatalf("got %d cards, want 4", len(cards))
 	}
@@ -646,7 +640,7 @@ func TestBuildHookCardsHistogram(t *testing.T) {
 			{Count: 5, Overflow: true},
 		}},
 	}
-	cards := buildHookCards(snaps)
+	cards := buildHookCards(snaps, nil)
 	if len(cards) != 1 {
 		t.Fatalf("got %d cards, want 1", len(cards))
 	}
@@ -1369,8 +1363,10 @@ func staticAsset(t *testing.T, r *Registry, name string) string {
 
 // With no saved document and no preset, the dashboard renders the built-in
 // default layout: one band per fixed block in the historical order, with the
-// empty my-charts band for pinned panels. Bands whose content is unavailable
-// (runtime metrics off, no hook metrics, no panels) start hidden.
+// empty my-charts band for pinned panels. The chart composites render as
+// their individual chart units, and bands whose content is unavailable
+// (runtime metrics off, no hook metrics, no histogram metrics, no endpoint
+// traffic, no panels) start hidden.
 func TestDashboardDefaultSectionsRender(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
 	body := renderDashboard(t, r)
@@ -1389,19 +1385,20 @@ func TestDashboardDefaultSectionsRender(t *testing.T) {
 		}
 		last = i
 	}
-	// Blocks render inside their band: the histogram block sits after the
-	// histogram band opens and before the next band (my-charts) starts.
-	hist := strings.Index(body, `data-section="histogram"`)
-	if hist < 0 || hist > strings.Index(body, `data-block="histogram"`) ||
-		strings.Index(body, `data-block="histogram"`) > strings.Index(body, `data-section="my-charts"`) {
-		t.Error("histogram block not nested inside its band")
+	// Blocks render inside their band: the all-metrics block sits after the
+	// all-metrics band opens.
+	all := strings.Index(body, `data-section="all-metrics"`)
+	if all < 0 || all > strings.Index(body, `data-block="all-metrics"`) {
+		t.Error("all-metrics block not nested inside its band")
 	}
-	// No runtime or hook metrics by default: those blocks are dropped and
-	// their panel-less bands start hidden, as does the empty my-charts band.
+	// No runtime or hook metrics, no endpoint traffic, no panels: those bands
+	// start hidden. The histogram band always has content — the middleware's
+	// built-in http_request_duration_seconds histogram expands into a unit.
 	for _, band := range []struct{ id, name string }{
 		{"runtime-health", "Runtime Health"},
 		{"hooks", "Hooks"},
 		{"my-charts", "My Charts"},
+		{"endpoint-latency", "Endpoint Latency"},
 	} {
 		if !strings.Contains(body, `data-section="`+band.id+`" data-name="`+band.name+`" hidden`) {
 			t.Errorf("band %s should render hidden with no content", band.id)
@@ -1411,17 +1408,24 @@ func TestDashboardDefaultSectionsRender(t *testing.T) {
 	for _, band := range []struct{ id, name string }{
 		{"histogram", "Histogram Time-Series"},
 		{"all-metrics", "All Metrics"},
-		{"endpoint-latency", "Endpoint Latency"},
 		{"internals", "Internals"},
 	} {
 		if strings.Contains(body, `data-name="`+band.name+`" hidden`) {
 			t.Errorf("band %s renders content but is hidden", band.id)
 		}
 	}
-	// The client bootstrap carries the same effective list, so the page and
-	// the layout API can never diverge.
-	if !strings.Contains(body, `[{"id":"runtime-health","name":"Runtime Health","items":["runtime-health"]},{"id":"histogram","name":"Histogram Time-Series","items":["histogram"]}`) {
-		t.Error("client bootstrap missing the default section list")
+	// The built-in histogram metric renders as its unit inside its band.
+	hist := strings.Index(body, `data-section="histogram"`)
+	unit := strings.Index(body, `data-block="hist:http_request_duration_seconds"`)
+	myCharts := strings.Index(body, `data-section="my-charts"`)
+	if hist < 0 || unit < hist || unit > myCharts {
+		t.Error("histogram unit not nested inside its band")
+	}
+	// The client bootstrap carries the same effective list, with the chart
+	// composites expanded into their units, so the page and the layout API
+	// can never diverge.
+	if !strings.Contains(body, `[{"id":"runtime-health","name":"Runtime Health","items":["rt-memory","rt-cpu","rt-goroutines"]},{"id":"histogram","name":"Histogram Time-Series","items":["hist:http_request_duration_seconds"]}`) {
+		t.Error("client bootstrap missing the expanded default section list")
 	}
 }
 
@@ -1488,8 +1492,8 @@ func TestAddChartSizeOptionsMatchServerVocabulary(t *testing.T) {
 			}
 		}
 	}
-	// The whole stepped 5-width × 3-height vocabulary must be reachable, so a
-	// size the server accepts is never unreachable from the UI.
+	// The whole stepped vocabulary must be reachable, so a size the server
+	// accepts is never unreachable from the UI.
 	if len(spans) != len(validPanelSizes) {
 		t.Errorf("modal dropdowns reach %d distinct spans (%v), want all %d width×height sizes", len(spans), spans, len(validPanelSizes))
 	}
@@ -1518,12 +1522,12 @@ func selectOptionValues(t *testing.T, body, marker string) []string {
 	return vals
 }
 
-// The pin-slot size selects are built client-side from dashboard.js's
-// PANEL_COLS/PANEL_ROWS arrays — the primary size-editing surface. The two
-// axes' cross-product must be exactly the spans the server's size validation
+// The pin-slot size dropdown is built client-side from dashboard.js's
+// PANEL_COLS/PANEL_ROWS arrays — the primary size-editing surface. Its
+// "NxM" entries must be exactly the spans the server's size validation
 // accepts, or setPanelSize writes a size the layout PUT rejects and
-// persistDash retries forever. Both editing surfaces must combine the pair
-// into the canonical "WxH" span only when both axes are set.
+// persistDash retries forever. The card, block, and pin-slot setters all
+// read their single dropdown's value directly.
 func TestClientPanelSizesMatchServerVocabulary(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
 	js := staticAsset(t, r, "dashboard.js")
@@ -1562,15 +1566,20 @@ func TestClientPanelSizesMatchServerVocabulary(t *testing.T) {
 			t.Errorf("server size %q missing from dashboard.js PANEL_COLS×PANEL_ROWS", s)
 		}
 	}
-	// The pair becomes a span only when both axes are chosen (either left
-	// unset keeps the chart's default size): the add-chart modal selection
-	// and the pin-slot select both join with the literal "x".
-	for _, join := range []string{
-		"cs.value && rs.value) s = cs.value + 'x' + rs.value",      // add-chart modal
-		"cols.value && rows.value ? cols.value + 'x' + rows.value", // pin-slot select
+	// The old "both axes must be chosen" rule is gone: a blank ("default")
+	// axis keeps the chart's current axis via effectiveSize — one pick is
+	// always enough, never a silent no-op. The add-chart modal still joins
+	// the pair explicitly (an explicit form).
+	for _, want := range []string{
+		"cs.value && rs.value) s = cs.value + 'x' + rs.value", // add-chart modal
+		"function effectiveSize(selW, selH, current)",         // live resize paths
+		"(selW || cw) + 'x' + (selH || ch)",                   // blank axis keeps current
+		"effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(card))",
+		"effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(slot))",
+		"effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(block))",
 	} {
-		if !strings.Contains(js, join) {
-			t.Errorf("dashboard.js missing the WxH combination %q", join)
+		if !strings.Contains(js, want) {
+			t.Errorf("dashboard.js missing the WxH combination %q", want)
 		}
 	}
 }
@@ -1590,8 +1599,8 @@ func TestDashboardPresetSectionsRender(t *testing.T) {
 
 	ops := strings.Index(body, `data-section="ops"`)
 	tail := strings.Index(body, `data-section="tail"`)
-	internals := strings.Index(body, `data-block="internals"`)
-	runtime := strings.Index(body, `data-block="runtime-health"`)
+	internals := strings.Index(body, `data-block="int-table"`)
+	runtime := strings.Index(body, `data-block="rt-memory"`)
 	allMetrics := strings.Index(body, `data-block="all-metrics"`)
 	if ops < 0 || tail < 0 || internals < ops || runtime < internals || tail < runtime || allMetrics < tail {
 		t.Errorf("preset bands/blocks out of order: ops=%d internals=%d runtime=%d tail=%d all-metrics=%d",
@@ -1607,8 +1616,16 @@ func TestDashboardPresetSectionsRender(t *testing.T) {
 	if strings.Contains(body, `data-section="histogram"`) {
 		t.Error("default band survived a full-list preset")
 	}
-	if !strings.Contains(body, `[{"id":"ops","name":"Ops","items":["internals","runtime-health"]},{"id":"tail","items":["all-metrics"]}]`) {
-		t.Error("client bootstrap missing the preset section list")
+	// The internals composite expands into its four units, in order, before
+	// the runtime units expand in the same band.
+	opsItems := markupWindow(body, `data-section="ops"`, `data-section="tail"`)
+	for _, id := range []string{"int-series", "int-dropped", "int-cap", "int-table", "rt-memory", "rt-cpu", "rt-goroutines"} {
+		if !strings.Contains(opsItems, `data-block="`+id+`"`) {
+			t.Errorf("expanded unit %s missing from the ops band", id)
+		}
+	}
+	if !strings.Contains(body, `[{"id":"ops","name":"Ops","items":["int-series","int-dropped","int-cap","int-table","rt-memory","rt-cpu","rt-goroutines"]},{"id":"tail","items":["all-metrics"]}]`) {
+		t.Error("client bootstrap missing the expanded preset section list")
 	}
 }
 
@@ -1860,6 +1877,9 @@ func TestStylesheetTimeframeWidthWinsOverInput(t *testing.T) {
 // reloads in localStorage, and the toggle button announces its state.
 func TestDashboardEditModeGatesEditAffordances(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
+	// One metric so the All Metrics grid renders a real card — its move/pin
+	// button group is edit-gated markup.
+	r.Register("app_queue_depth", GaugeType, "queue depth", nil, nil, 0, 0)
 	body := renderDashboard(t, r)
 
 	for _, affordance := range []string{
@@ -1883,11 +1903,10 @@ func TestDashboardEditModeGatesEditAffordances(t *testing.T) {
 	if !strings.Contains(css, "body:not(.edit-mode) .edit-only") {
 		t.Error("styles.css missing the edit-only visibility gate")
 	}
-	// Drag/move handlers refuse to run outside edit mode: All Metrics, Hooks,
-	// Endpoints (drag start + move buttons), Runtime Health, and section
-	// blocks/panels.
-	if n := strings.Count(js, "if (!editMode()) return;"); n < 6 {
-		t.Errorf("drag/move edit-mode gating found %d times, want at least 6", n)
+	// Drag/move handlers refuse to run outside edit mode: All Metrics/Hooks
+	// grids, section blocks/units, pinned panels.
+	if n := strings.Count(js, "if (!editMode()) return;"); n < 3 {
+		t.Errorf("drag/move edit-mode gating found %d times, want at least 3", n)
 	}
 	// The flag survives reloads (D5) and drives the body class.
 	if !strings.Contains(js, `localStorage.getItem('golens.editmode') === '1'`) ||
@@ -1958,7 +1977,7 @@ func TestSectionTreeLinksAndSettlesHidden(t *testing.T) {
 		{ID: "holder"},                    // no own content, content nested below
 		{ID: "nested", Parent: "holder", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
 		{ID: "tip", Parent: "nested"}, // empty leaf under a content band
-	}, false, nil)
+	}, false, nil, nil, nil)
 	roots := sectionTree(views, nil)
 
 	if len(roots) != 2 || roots[0].ID != "orphan" || roots[1].ID != "holder" {
@@ -2060,5 +2079,391 @@ func TestDashboardNestedSectionsClientWiring(t *testing.T) {
 	}
 	if !strings.Contains(css, "body.edit-mode .dash-section > .sec-head") {
 		t.Error("styles.css missing the band drag affordance")
+	}
+}
+
+// The composite chart blocks render as individual chart units: each unit is
+// one sec-block in its band's chart grid, carrying its kind class, its
+// default span (a per-item size overrides), its canvas, and the unit's own
+// edit actions. Runtime units need runtime metrics, histogram units their
+// metric's snapshot, endpoint units tracked traffic.
+func TestDashboardChartUnitsRender(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RuntimeMetrics.Enabled = true
+	r := newConfigRegistry(t, cfg)
+	r.Register("job_duration_seconds", HistogramType, "job duration", nil, DefaultHistogramBounds, 0, 0)
+
+	// Track one endpoint through the latency middleware, then render.
+	var body string
+	t.Cleanup(func() {})
+	mux := http.NewServeMux()
+	r.MountUI(mux)
+	tracked := r.LatencyMiddleware(mux)
+	req := httptest.NewRequest("GET", "/api/x", nil)
+	w := httptest.NewRecorder()
+	tracked.ServeHTTP(w, req)
+
+	rec := httptest.NewRecorder()
+	newServer(r).ServeHTTP(rec, httptest.NewRequest("GET", "/metrics", nil))
+	if rec.Code != 200 {
+		t.Fatalf("dashboard status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body = rec.Body.String()
+
+	// Runtime units: the memory chart keeps its full-row default, CPU and
+	// goroutines share the row, and each carries its own canvas.
+	for _, tc := range []struct{ id, span string }{
+		{"rt-memory", "card-12x4"},
+		{"rt-cpu", "card-6x4"},
+		{"rt-goroutines", "card-6x4"},
+	} {
+		marker := `data-block="` + tc.id + `"`
+		i := strings.Index(body, marker)
+		if i < 0 {
+			t.Errorf("runtime unit %s missing", tc.id)
+			continue
+		}
+		head := body[max(0, i-200):i]
+		if !strings.Contains(head, `class="sec-block `+tc.span+` unit"`) {
+			t.Errorf("unit %s does not render its default span %s (window %q)", tc.id, tc.span, head)
+		}
+	}
+	if !strings.Contains(body, `id="rt-mem"`) || !strings.Contains(body, `rtMemoryChart()`) {
+		t.Error("memory unit missing its canvas or component")
+	}
+	if !strings.Contains(body, `id="rt-cpu"`) || !strings.Contains(body, `rtCpuChart()`) {
+		t.Error("cpu unit missing its canvas or component")
+	}
+	if !strings.Contains(body, `id="rt-goro"`) || !strings.Contains(body, `rtGoroChart()`) {
+		t.Error("goroutines unit missing its canvas or component")
+	}
+
+	// The histogram metric renders as its unit: snapshot-derived legend and
+	// the bars-default span.
+	if !strings.Contains(body, `data-block="hist:job_duration_seconds"`) {
+		t.Error("histogram unit missing")
+	}
+	if !strings.Contains(body, `id="hist-ts-job_duration_seconds"`) || !strings.Contains(body, `histUnit()`) {
+		t.Error("histogram unit missing its canvas or component")
+	}
+	if !strings.Contains(body, `>0.005</span>`) {
+		t.Error("histogram unit legend missing the first bucket bound")
+	}
+
+	// The tracked endpoint renders as its unit with method/path for the
+	// component to poll by.
+	if !strings.Contains(body, `data-block="ep:GET /api/x"`) {
+		t.Error("endpoint unit missing")
+	}
+	if !strings.Contains(body, `data-method="GET" data-path="/api/x"`) || !strings.Contains(body, `epUnit()`) {
+		t.Error("endpoint unit missing its identity or component")
+	}
+
+	// The internals composite renders as four units: three stat tiles (each
+	// 4x2 by default) and the full-width cardinality table (12x4).
+	for _, tc := range []struct{ id, span string }{
+		{"int-series", "card-4x2"},
+		{"int-dropped", "card-4x2"},
+		{"int-cap", "card-4x2"},
+		{"int-table", "card-12x4"},
+	} {
+		marker := `data-block="` + tc.id + `"`
+		i := strings.Index(body, marker)
+		if i < 0 {
+			t.Errorf("internals unit %s missing", tc.id)
+			continue
+		}
+		if !strings.Contains(body[max(0, i-200):i], `class="sec-block `+tc.span+` unit"`) {
+			t.Errorf("unit %s does not render its default span %s", tc.id, tc.span)
+		}
+	}
+	if !strings.Contains(body, `cardinalityStat('series')`) || !strings.Contains(body, `cardinalityCap(`) {
+		t.Error("internals stat units missing their components")
+	}
+	if !strings.Contains(body, `cardinalityPanel(`) || !strings.Contains(body, `Per-Metric Cardinality`) {
+		t.Error("cardinality table unit missing its component or markup")
+	}
+}
+
+// The client half of the chart-unit model: cards' size dropdowns populate
+// from the bootstrap vocabulary and apply their span immediately, block/unit
+// sizes persist through the section path, moves skip hidden bands, dead
+// dynamic units are dropped instead of carried forward, and the per-unit
+// components replaced the composite ones.
+func TestDashboardChartUnitsClientWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+
+	// Card size dropdowns fill from the bootstrap vocabulary and select the
+	// card's current span (the shared cards template renders each select
+	// with only the leading "default" option — "unpopulated" is < 2
+	// options, never 0).
+	for _, frag := range []string{
+		"function populateCardSizes()",
+		"GoLensConfig.panelCols",
+		"GoLensConfig.panelRows",
+		"cs.options.length < 2",
+		"function spanClassOf(el)",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing card-size wiring: %s", frag)
+		}
+	}
+	// Resizing is immediate: the span class swaps on the node, and the
+	// section path persists block/unit sizes (persistDash never reads
+	// data-size back into the document).
+	if !strings.Contains(js, "function applySpanClass(el, size)") ||
+		!strings.Contains(js, "applySpanClass(block, size)") ||
+		!strings.Contains(js, "applySpanClass(card, size)") {
+		t.Error("resize does not apply the span class immediately")
+	}
+	if !strings.Contains(js, "block.setAttribute('data-size', size || '')") ||
+		!strings.Contains(js, "applySpanClass(block, size);\n  persistSectionsFromDOM()") {
+		t.Error("block/unit size not persisted through persistSectionsFromDOM")
+	}
+	// One metric, one size: card sizes sync into the pinned panel config and
+	// back, so the All Metrics card and its pinned clone can never disagree.
+	for _, frag := range []string{
+		"function setMetricSize(metric, size)",
+		"setMetricSize(card.getAttribute('data-metric'), size)",
+		"setMetricSize(metric, size)",
+		"setMetricSize(n, sel.size)",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing size sync wiring: %s", frag)
+		}
+	}
+	// Reordering is drag-only; the move-button helpers are gone.
+	for _, gone := range []string{"function moveCard(", "function moveSectionItem(", "function moveGridCard(", "function neighborIndex(", "function sectionItemVisible("} {
+		if strings.Contains(js, gone) {
+			t.Errorf("move-button helper still present: %s", gone)
+		}
+	}
+	// Dynamic units that did not render are gone from the server: dropped,
+	// not carried forward.
+	if !strings.Contains(js, "function unitKindOf(id)") ||
+		!strings.Contains(js, `if (kind === 'hist' || kind === 'ep') return;`) {
+		t.Error("dead dynamic units not dropped on persist")
+	}
+	// The per-unit components exist; the composite ones are gone.
+	for _, fn := range []string{"function rtMemoryChart()", "function rtCpuChart()", "function rtGoroChart()", "function histUnit()", "function epUnit()"} {
+		if !strings.Contains(js, fn) {
+			t.Errorf("dashboard.js missing unit component %s", fn)
+		}
+	}
+	for _, gone := range []string{"function runtimeHealth()", "function histogramTimeSeries()", "function endpointLatency()"} {
+		if strings.Contains(js, gone) {
+			t.Errorf("composite component still present: %s", gone)
+		}
+	}
+}
+
+// The band grid is the width system's foundation: exactly one 12-column
+// definition for .sec-body may exist, and it must come AFTER the base
+// single-column rule — media queries add no specificity, so a later
+// same-specificity base rule silently flattens every band to one
+// content-sized track and every width span renders as mush (the 3/4-1/4
+// bug). The size vocabulary itself multiplies one base value per axis:
+// width = --w columns of the grid, height = calc(--h * 5.25rem - 1.25rem),
+// with each .card-WxH class only naming the pair.
+func TestDashboardBandGridCascadeAndSizeVocabulary(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	css := staticAsset(t, r, "styles.css")
+
+	base := strings.Index(css, ".sec-body { display: grid; gap: 1.25rem; grid-template-columns: minmax(0, 1fr); }")
+	wide := strings.Index(css, ".sec-body { grid-template-columns: repeat(12, minmax(0, 1fr)); }")
+	if base < 0 || wide < 0 {
+		t.Fatalf("band grid rules missing (base at %d, wide at %d)", base, wide)
+	}
+	if wide < base {
+		t.Error("the 12-column .sec-body rule precedes the base rule; the cascade flattens bands to one track")
+	}
+	// The top utility grid rule must not carry .sec-body (that duplicate is
+	// what created the losing-definition trap in the first place).
+	if strings.Contains(css, ".grid-charts, .sec-body { grid-template-columns") {
+		t.Error("duplicate .sec-body 12-column definition in the utility media block")
+	}
+
+	// One multiplication formula per axis; no hard-coded per-class widths.
+	if !strings.Contains(css, "grid-column: span var(--w, 4);") {
+		t.Error("width spans not driven by the --w variable")
+	}
+	if !strings.Contains(css, "height: calc(var(--h, 4) * 5.25rem - 1.25rem);") {
+		t.Error("heights not driven by the --h calc formula")
+	}
+	if strings.Count(css, "grid-column: span ") != 1 {
+		t.Errorf("width spans defined %d times, want exactly one multiplication point", strings.Count(css, "grid-column: span "))
+	}
+
+	// Every vocabulary size names its pair, and only the vocabulary.
+	re := regexp.MustCompile(`\.card-(\d+)x(\d+)\s*\{\s*--w:\s*(\d+);\s*--h:\s*(\d+);\s*\}`)
+	found := map[string][2]string{}
+	for _, m := range re.FindAllStringSubmatch(css, -1) {
+		if m[1] != m[3] || m[2] != m[4] {
+			t.Errorf("size class .card-%sx%s maps to --w:%s --h:%s", m[1], m[2], m[3], m[4])
+		}
+		found[m[1]+"x"+m[2]] = [2]string{m[1], m[2]}
+	}
+	for _, w := range []string{"2", "4", "6", "8", "10", "12"} {
+		for _, h := range []string{"2", "4", "6", "8", "10", "12"} {
+			if _, ok := found[w+"x"+h]; !ok {
+				t.Errorf("size class .card-%sx%s missing from styles.css", w, h)
+			}
+		}
+	}
+	if len(found) != 36 {
+		t.Errorf("styles.css defines %d size classes, want exactly the 36-size vocabulary", len(found))
+	}
+}
+
+// The internals composite renders as its four chart units inside its band,
+// each with its own default span and edit actions (own WxH), replacing the
+// old single-block rendering.
+func TestDashboardInternalsUnitsRender(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+
+	if !strings.Contains(body, `data-section="internals"`) {
+		t.Fatal("internals band missing")
+	}
+	for _, tc := range []struct{ id, span string }{
+		{"int-series", "card-4x2"},
+		{"int-dropped", "card-4x2"},
+		{"int-cap", "card-4x2"},
+		{"int-table", "card-12x4"},
+	} {
+		if !strings.Contains(body, `class="sec-block `+tc.span+` unit" data-block="`+tc.id+`"`) {
+			t.Errorf("internals unit %s missing or missing its default span %s", tc.id, tc.span)
+		}
+	}
+	if !strings.Contains(body, `cardinalityStat('series')`) || !strings.Contains(body, `cardinalityStat('dropped')`) {
+		t.Error("internals stat units missing their components")
+	}
+	if !strings.Contains(body, `cardinalityCap(`) || !strings.Contains(body, `cardinalityPanel(`) {
+		t.Error("internals cap/table units missing their components")
+	}
+}
+
+// The block-actions gate: chart units and the internals block carry their
+// own WxH config row; the card-grid blocks (all-metrics, hooks) carry none —
+// their cards own the sizing, and a second config row over the first card
+// reads as a duplicate.
+func TestDashboardBlockActionsGate(t *testing.T) {
+	secs := []DashboardSection{
+		{ID: "main", Items: []DashboardSectionItem{
+			{ID: BlockAllMetrics},
+			{ID: BlockHooks},
+			{ID: BlockInternals},
+			{ID: UnitRTMemory},
+			{ID: UnitIntCardTable},
+		}},
+	}
+	views := buildSectionViews(secs, true, []metricCard{{}}, nil, nil)
+	all := views[0]
+	if len(all.Items) != 4 {
+		t.Fatalf("items = %d (the internals composite must expand), want 4 units", len(all.Items))
+	}
+	byID := map[string]sectionItemView{}
+	for _, it := range all.Items {
+		byID[it.ID] = it
+	}
+	for _, id := range []string{UnitRTMemory, UnitIntCardTable} {
+		if !byID[id].BlockActions {
+			t.Errorf("unit %s lost its block actions", id)
+		}
+	}
+	for _, id := range []string{BlockAllMetrics, BlockHooks} {
+		if byID[id].BlockActions {
+			t.Errorf("card-grid block %s still carries block-level config", id)
+		}
+	}
+	if !byID[UnitIntCardTable].BlockActions {
+		t.Error("internals table unit lost its block actions")
+	}
+}
+
+// The add-chart modal wiring: the section dropdown fills from the layout's
+// current sections; the new-section button/input pair swaps with focus and
+// commits names; a committed name routes the chart into a fresh bottom band
+// (ensureSectionDom builds its markup); every open resets the control.
+func TestDashboardAddChartModalWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+
+	for _, frag := range []string{
+		"function populateSectionOptions()",
+		"function startNewSection()",
+		"function commitNewSection(refocus)",
+		"function resetNewSection()",
+		"newSectionName = null;",
+		"function ensureSectionDom(id, name)",
+		"dashCfg.sections.push({ id: id, name: newSection, items: [p.id] });",
+		"ensureSectionDom(id, newSection);",
+		"st.pin(n, section, newSection);",
+		"resetNewSection();",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing add-chart modal wiring: %s", frag)
+		}
+	}
+}
+
+// The modal closes on Escape and on a click landing on the backdrop itself
+// (@click.self — a click inside the modal must not close it).
+func TestDashboardModalClickOutside(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+	overlay := markupWindow(body, `class="modal-overlay"`, ">")
+	if !strings.Contains(overlay, `@click.self="$store.ui.add=false"`) {
+		t.Error("add-chart modal overlay missing the backdrop click-to-close")
+	}
+	if !strings.Contains(overlay, `@keydown.escape.window="$store.ui.add=false"`) {
+		t.Error("add-chart modal overlay missing the escape close")
+	}
+}
+
+// The per-unit poll lifecycle helpers and the internals stat components the
+// unit templates bind against.
+func TestDashboardUnitComponentsWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function unitTicker(el, refresh)",
+		"function unitHistory(names, el)",
+		"function lastPoint(points, fallback)",
+		"function cardinalityStat(kind)",
+		"function cardinalityCap(maxSeries)",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing unit component wiring: %s", frag)
+		}
+	}
+}
+
+// The modal layout: chart type and section share the first row, size gets
+// its own second row, and the search input carries extra space below it.
+func TestDashboardAddChartModalLayout(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+
+	typeRow := strings.Index(body, `id="add-chart-type"`)
+	secRow := strings.Index(body, `id="add-chart-section"`)
+	sizeRow := strings.Index(body, `id="add-chart-cols"`)
+	list := strings.Index(body, `class="modal-list"`)
+	if typeRow < 0 || secRow < 0 || sizeRow < 0 || list < 0 {
+		t.Fatalf("modal fields missing (type=%d section=%d size=%d list=%d)", typeRow, secRow, sizeRow, list)
+	}
+	// Chart type and section sit in the FIRST .form-cols, size in a SECOND
+	// one that opens after the first closes.
+	firstForm := strings.Index(body, `class="form-cols"`)
+	secondForm := strings.Index(body[firstForm+1:], `class="form-cols"`) + firstForm + 1
+	if !(typeRow > firstForm && secRow > firstForm && secRow < secondForm && typeRow < secondForm) {
+		t.Error("chart type and section are not in the same first row")
+	}
+	if !(sizeRow > secondForm && sizeRow < list) {
+		t.Error("size field is not in its own second row")
+	}
+	if !strings.Contains(body, `class="input modal-search"`) {
+		t.Error("modal search input missing the spacing class")
 	}
 }

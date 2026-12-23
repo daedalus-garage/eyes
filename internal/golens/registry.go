@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 )
+
 // Registry is the source of truth (Layer 2). It owns the metric store, the
 // non-blocking ingestion queue, the background aggregation loop, optional
 // persistence, and OTLP export.

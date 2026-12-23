@@ -2,7 +2,9 @@ package golens
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -149,12 +151,12 @@ func TestGridSizeMapsSpansAndLegacyPresets(t *testing.T) {
 		{"sm", "4x4", true},
 		{"md", "8x4", true},
 		{"lg", "12x4", true},
-		{"xxl", "", false},  // legacy test's unknown value
-		{"13x2", "", false}, // width outside the 12-column grid
+		{"xxl", "", false},   // legacy test's unknown value
+		{"13x2", "", false},  // width outside the 12-column grid
 		{"8x8", "8x8", true}, // both axes in the expanded 2..12 vocabulary
-		{"8X4", "", false},  // uppercase separator is not vocabulary
-		{"8", "", false},    // height missing
-		{"x4", "", false},   // width missing
+		{"8X4", "", false},   // uppercase separator is not vocabulary
+		{"8", "", false},     // height missing
+		{"x4", "", false},    // width missing
 	}
 	for _, tc := range tests {
 		out, ok := gridSize(tc.in)
@@ -969,5 +971,304 @@ func TestDashboardConfigDeleteFailureQuotedErrorBody(t *testing.T) {
 	}
 	if !strings.Contains(e["error"], `da"shdir`) {
 		t.Errorf("error = %q, want the quoted path to survive intact", e["error"])
+	}
+}
+
+// The legacy chart composites expand into their individual chart units on
+// read/render: runtime-health becomes the three runtime units in order,
+// idempotently (an already-expanded list passes through unchanged).
+func TestExpandSectionsMigratesComposites(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	secs := []DashboardSection{
+		{ID: BlockRuntimeHealth, Name: "Runtime Health", Items: []DashboardSectionItem{{ID: BlockRuntimeHealth}}},
+		{ID: "main", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
+	}
+	out := r.expandSections(secs, false)
+	if out[0].ID != BlockRuntimeHealth {
+		t.Fatalf("band id changed: %s", out[0].ID)
+	}
+	got := make([]string, 0, len(out[0].Items))
+	for _, it := range out[0].Items {
+		got = append(got, it.ID)
+	}
+	if !sameStrings(got, runtimeUnitIDs) {
+		t.Errorf("expanded items = %v, want %v", got, runtimeUnitIDs)
+	}
+	// The untouched band stays untouched.
+	if len(out[1].Items) != 1 || out[1].Items[0].ID != BlockAllMetrics {
+		t.Errorf("plain block item altered: %+v", out[1].Items)
+	}
+	// Idempotent: expanding an expanded list changes nothing.
+	again := r.expandSections(out, false)
+	if fmt.Sprint(again) != fmt.Sprint(out) {
+		t.Errorf("expansion not idempotent:\nfirst  %v\nsecond %v", out, again)
+	}
+}
+
+// A unit that exists on the server but is placed nowhere (a histogram metric
+// registered after the layout was saved) joins the end of the last band that
+// already shows a unit of its family — a new chart is never invisible. A
+// family placed nowhere is left alone: deliberate removal stays removed.
+func TestExpandSectionsAppendsMissingUnitsToFamilyBand(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig()) // registers one histogram metric
+	r.Register("job_duration_seconds", HistogramType, "job duration", nil, DefaultHistogramBounds, 0, 0)
+
+	// Family present: the new histogram unit appends to the histogram band.
+	secs := []DashboardSection{
+		{ID: "hist", Items: []DashboardSectionItem{{ID: UnitHistPrefix + "http_request_duration_seconds"}}},
+		{ID: "main", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
+	}
+	out := r.expandSections(secs, true)
+	items := out[0].Items
+	if len(items) != 2 || items[1].ID != UnitHistPrefix+"job_duration_seconds" {
+		t.Errorf("missing unit not appended to the family band: %+v", items)
+	}
+	if len(out[1].Items) != 1 {
+		t.Errorf("unit leaked into another band: %+v", out[1].Items)
+	}
+
+	// Family placed nowhere: nothing appends even though units exist.
+	secs = []DashboardSection{{ID: "main", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}}}
+	out = r.expandSections(secs, true)
+	if len(out[0].Items) != 1 {
+		t.Errorf("familyless layout grew items: %+v", out[0].Items)
+	}
+}
+
+// Chart units obey the block uniqueness rule: one placement tree-wide. A
+// unit repeated across bands is a rejected PUT (a rejected PUT retries
+// forever on the client, so the gate must be airtight).
+func TestDashboardConfigPutRejectsDuplicateUnit(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	h := r.dashboardConfigHandler()
+	doc := `{"version":1,"order":{},"sections":[
+	        {"id":"a","items":["rt-cpu"]},
+	        {"id":"b","items":["rt-cpu"]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 400 {
+		t.Errorf("duplicate unit PUT status = %d, want 400, body %s", rec.Code, rec.Body.String())
+	}
+	// Same rule within one band.
+	doc = `{"version":1,"order":{},"sections":[{"id":"a","items":["hist:x","hist:x"]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 400 {
+		t.Errorf("same-band duplicate unit PUT status = %d, want 400", rec.Code)
+	}
+}
+
+// Chart units are valid section items on PUT (syntax-checked: non-empty,
+// in-vocabulary size), so a migrated client document persists cleanly — but
+// a panel may not claim a unit id, which would be ambiguous in Items.
+func TestDashboardConfigPutAcceptsUnitsRejectsUnitPanelIDs(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	h := r.dashboardConfigHandler()
+	doc := `{"version":1,"order":{},"sections":[
+	        {"id":"a","items":[{"id":"ep:GET /api/x","size":"4x4"},{"id":"rt-memory","size":"12x4"}]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 200 {
+		t.Errorf("unit items PUT status = %d, want 200, body %s", rec.Code, rec.Body.String())
+	}
+	// Malformed unit ids are rejected: prefixes must carry content.
+	doc = `{"version":1,"order":{},"sections":[{"id":"a","items":["hist:"]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 400 {
+		t.Errorf("empty hist unit PUT status = %d, want 400", rec.Code)
+	}
+	// A panel wearing a unit id is ambiguous and rejected.
+	doc = `{"version":1,"panels":[{"id":"rt-cpu","metric":"my_metric"}],"order":{},"sections":[{"id":"a","items":["rt-cpu"]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 400 {
+		t.Errorf("unit-id panel PUT status = %d, want 400, body %s", rec.Code, rec.Body.String())
+	}
+}
+
+// GET projects the expanded unit list, so clients always see — and persist
+// back — the layout rendering uses; a legacy document migrates on the first
+// layout edit without a server-side rewrite.
+func TestDashboardConfigGetProjectsExpandedUnits(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	h := r.dashboardConfigHandler()
+	doc := `{"version":1,"order":{},"sections":[
+	        {"id":"ops","name":"Ops","items":["internals","runtime-health"]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 200 {
+		t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	got := getDashboardConfig(t, r)
+	var ops *DashboardSection
+	for i := range got.Sections {
+		if got.Sections[i].ID == "ops" {
+			ops = &got.Sections[i]
+		}
+	}
+	if ops == nil {
+		t.Fatal("ops band missing from GET projection")
+	}
+	want := []string{UnitIntSeries, UnitIntDropped, UnitIntCap, UnitIntCardTable, UnitRTMemory, UnitRTCPU, UnitRTGoroutines}
+	gotIDs := make([]string, 0, len(ops.Items))
+	for _, it := range ops.Items {
+		gotIDs = append(gotIDs, it.ID)
+	}
+	if !sameStrings(gotIDs, want) {
+		t.Errorf("GET ops items = %v, want %v", gotIDs, want)
+	}
+}
+
+// One size per chart, honored by every surface that renders it:
+// card_sizes drives the HTTP status card (its 12x4 is a default, not a
+// constant) and the hook cards, exactly like any other card; a section
+// item's size drives its block or chart unit.
+func TestCardSizesReachEveryCardSurface(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	r.Register("hook_metric", GaugeType, "hook gauge", nil, nil, 0, 0)
+	h := r.dashboardConfigHandler()
+
+	doc := `{"version":1,"card_sizes":{"http_requests_total":"8x4","hook_metric":"6x4"},"order":{},"sections":[{"id":"main","items":[{"id":"rt-memory","size":"10x4"}]}]}`
+	if rec := configRequest(h, http.MethodPut, doc); rec.Code != 200 {
+		t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	// The HTTP status card renders only once requests were recorded; the
+	// registry runs so the sample drains into the snapshot.
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx)
+	t.Cleanup(func() { cancel(); r.Close() })
+	r.Record("http_requests_total_2xx", 3)
+	waitForDrain(r)
+
+	// The All Metrics fragment renders the HTTP card at the saved span.
+	rec := httptest.NewRecorder()
+	r.MetricsDataHTTPHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/metrics/data", nil))
+	if w := markupWindow(rec.Body.String(), `data-metric="http_requests_total"`, "card-head"); !strings.Contains(w, "card-8x4") {
+		t.Errorf("HTTP card ignores card_sizes (window %q)", w)
+	}
+
+	// The hooks fragment renders the hook card at the saved span.
+	hrec := httptest.NewRecorder()
+	r.HooksHandler(hrec, httptest.NewRequest("GET", "/metrics/hooks", nil))
+	if w := markupWindow(hrec.Body.String(), `data-metric="hook_metric"`, "card-head"); !strings.Contains(w, "card-6x4") {
+		t.Errorf("hook card ignores card_sizes (window %q)", w)
+	}
+}
+
+// healGridSpans maps a loaded document's sizes onto the canonical grid
+// vocabulary: legacy sm/md/lg read as the spans they rendered, unknown
+// values drop (a dead size would render a class no stylesheet knows).
+func TestHealGridSpans(t *testing.T) {
+	d := defaultDashboardConfig()
+	d.Panels = []DashboardPanel{
+		{ID: "p1", Metric: "m1", Size: "lg"},    // legacy: 12x4
+		{ID: "p2", Metric: "m2", Size: "sm"},    // legacy: 4x4
+		{ID: "p3", Metric: "m3", Size: "6x4"},   // canonical: passthrough
+		{ID: "p4", Metric: "m4", Size: "bogus"}, // unknown: dropped
+	}
+	d.CardSizes = map[string]string{"a": "md", "b": "999x9", "c": ""}
+	healGridSpans(d)
+
+	want := []string{"12x4", "4x4", "6x4", ""}
+	got := make([]string, 0, len(d.Panels))
+	for _, p := range d.Panels {
+		got = append(got, p.Size)
+	}
+	if !sameStrings(got, want) {
+		t.Errorf("panel sizes = %v, want %v", got, want)
+	}
+	if d.CardSizes["a"] != "8x4" {
+		t.Errorf("card_sizes md = %q, want 8x4", d.CardSizes["a"])
+	}
+	if _, ok := d.CardSizes["b"]; ok {
+		t.Error("invalid card size b survived healing")
+	}
+}
+
+// Endpoint unit ids round-trip through their "ep:METHOD path" text form;
+// malformed ids (no separator) are rejected by the parser.
+func TestEndpointUnitIDRoundTrip(t *testing.T) {
+	s := EndpointLatencySnapshot{Method: "GET", Path: "/api/widgets/:id"}
+	id := epUnitID(s)
+	if id != "ep:GET /api/widgets/:id" {
+		t.Fatalf("epUnitID = %q", id)
+	}
+	method, path, ok := parseEPUnitID(id)
+	if !ok || method != "GET" || path != "/api/widgets/:id" {
+		t.Errorf("parseEPUnitID = %q %q ok=%v", method, path, ok)
+	}
+	for _, bad := range []string{"ep:", "ep:GET", "ep:GET "} {
+		if _, _, ok := parseEPUnitID(bad); ok {
+			t.Errorf("parseEPUnitID(%q) accepted a malformed id", bad)
+		}
+	}
+}
+
+// Every fixed-set chart unit has a soft default span inside the size
+// vocabulary — an unlisted unit would render with an empty class and no
+// grid placement.
+func TestUnitDefaultSizesCoverFixedUnits(t *testing.T) {
+	for _, id := range append(append([]string{}, runtimeUnitIDs...), internalUnitIDs...) {
+		size, ok := unitDefaultSizes[id]
+		if !ok {
+			t.Errorf("fixed unit %s has no default size", id)
+			continue
+		}
+		if !validPanelSizes[size] {
+			t.Errorf("unit %s default size %q is out of vocabulary", id, size)
+		}
+	}
+	for id := range unitDefaultSizes {
+		if unitIDKind(id) == "" {
+			t.Errorf("unitDefaultSizes entry %q is not a fixed unit id", id)
+		}
+	}
+}
+
+// The saved endpoint order arranges the endpoint units when the legacy
+// endpoint-latency composite expands; endpoints the order does not name
+// keep their relative order at the end.
+func TestSortEndpointsByOrder(t *testing.T) {
+	eps := []EndpointLatencySnapshot{
+		{Method: "GET", Path: "/a"},
+		{Method: "GET", Path: "/b"},
+		{Method: "POST", Path: "/c"},
+	}
+	sorted := sortEndpointsByOrder(eps, []string{"POST /c", "GET /a"})
+	var got []string
+	for _, s := range sorted {
+		got = append(got, s.Method+" "+s.Path)
+	}
+	if !sameStrings(got, []string{"POST /c", "GET /a", "GET /b"}) {
+		t.Errorf("sorted = %v", got)
+	}
+	// No order at all: snapshots keep their (path-then-method) sort.
+	sorted = sortEndpointsByOrder(eps, nil)
+	if len(sorted) != 3 || sorted[0].Path != "/a" {
+		t.Errorf("nil order changed snapshot order: %v", sorted)
+	}
+}
+
+// The internals composite expands into its four units in order; the
+// internals family participates in append-missing exactly like runtime.
+func TestExpandSectionsInternalsComposite(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	secs := []DashboardSection{
+		{ID: BlockInternals, Name: "Internals", Items: []DashboardSectionItem{{ID: BlockInternals, Size: "12x8"}}},
+		{ID: "main", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}},
+	}
+	out := r.expandSections(secs, false)
+	got := make([]string, 0, len(out[0].Items))
+	for _, it := range out[0].Items {
+		got = append(got, it.ID)
+	}
+	if !sameStrings(got, internalUnitIDs) {
+		t.Errorf("internals expansion = %v, want %v", got, internalUnitIDs)
+	}
+	// Idempotent.
+	again := r.expandSections(out, false)
+	if fmt.Sprint(again) != fmt.Sprint(out) {
+		t.Error("internals expansion not idempotent")
+	}
+	// The internals family joins the internals band like runtime joins its.
+	out = r.expandSections(secs, true)
+	if len(out[0].Items) != len(internalUnitIDs) {
+		t.Errorf("internals band = %+v", out[0].Items)
+	}
+	// A layout with no internals units anywhere stays unchanged even with
+	// appendMissing: deliberate removal stays removed.
+	empty := []DashboardSection{{ID: "main", Items: []DashboardSectionItem{{ID: BlockAllMetrics}}}}
+	out = r.expandSections(empty, true)
+	if len(out[0].Items) != 1 {
+		t.Errorf("familyless layout grew internals units: %+v", out[0].Items)
 	}
 }

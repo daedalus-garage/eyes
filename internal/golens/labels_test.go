@@ -134,7 +134,7 @@ func TestCardinalityTrackerAllowDuplicate(t *testing.T) {
 func TestCardinalityTrackerUnlimited(t *testing.T) {
 	ct := newCardinalityTracker(0, false) // 0 = unlimited
 	for i := 0; i < 1000; i++ {
-		labels := []Label{{Name: "i", Value: string(rune('a' + i%26)) + string(rune('0'+i/26))}}
+		labels := []Label{{Name: "i", Value: string(rune('a'+i%26)) + string(rune('0'+i/26))}}
 		if !ct.Allow("m", labels) {
 			t.Errorf("combo %d should be allowed (unlimited)", i)
 		}

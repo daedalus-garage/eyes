@@ -10,13 +10,13 @@ import (
 // Config is the top-level GoLens configuration. Every field is optional; a
 // zero-value Config produces a working, in-memory-only registry.
 type Config struct {
-	Storage        StorageConfig        `yaml:"storage"`
-	OTLP           OTLPConfig           `yaml:"otlp"`
-	UI             UIConfig             `yaml:"ui"`
-	RuntimeMetrics RuntimeMetricsConfig `yaml:"runtime_metrics"`
+	Storage           StorageConfig        `yaml:"storage"`
+	OTLP              OTLPConfig           `yaml:"otlp"`
+	UI                UIConfig             `yaml:"ui"`
+	RuntimeMetrics    RuntimeMetricsConfig `yaml:"runtime_metrics"`
 	ProjectName       string               `yaml:"project_name"`
 	DashboardSubtitle string               `yaml:"dashboard_subtitle"`
-	Debug          bool                 `yaml:"debug"`
+	Debug             bool                 `yaml:"debug"`
 
 	// IngestQueueSize bounds the non-blocking ingestion channel. When full,
 	// new samples are dropped to protect the request lifecycle.
@@ -166,9 +166,9 @@ func DefaultConfig() Config {
 		},
 		ProjectName:       "GoLens",
 		DashboardSubtitle: "discovery dashboard",
-		IngestQueueSize: 4096,
-		MaxMetrics:      10_000,
-		MaxEndpoints:    128,
+		IngestQueueSize:   4096,
+		MaxMetrics:        10_000,
+		MaxEndpoints:      128,
 		Labels: LabelsConfig{
 			NormalizePaths: true,
 			MaxLength:      0,
@@ -182,7 +182,7 @@ func DefaultConfig() Config {
 			DefaultCooldown:    5 * time.Minute,
 			LogPersist:         true,
 		},
-		FlushInterval:   30 * time.Second,
+		FlushInterval: 30 * time.Second,
 		// Exclude the dashboard routes so the UI's own HTMX polling doesn't
 		// inflate the request/error counters (self-instrumentation feedback).
 		ExcludePatterns: []string{"^/metrics"},

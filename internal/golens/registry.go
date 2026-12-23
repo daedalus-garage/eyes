@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 	"time"
 )
+
 // Registry is the source of truth (Layer 2). It owns the metric store, the
 // non-blocking ingestion queue, the background aggregation loop, optional
 // persistence, and OTLP export.
@@ -252,8 +253,19 @@ func (r *Registry) mustRegister(name string, t MetricType, desc string, labels [
 	r.mu.Unlock()
 }
 
-// Register declares a custom metric. Safe to call before Start.
-func (r *Registry) Register(name string, t MetricType, desc string, labels []string, bounds []float64, gaugeMin, gaugeMax float64) *Metric {
+// GaugeOption customizes a metric at Register time.
+type GaugeOption func(*Metric)
+
+// WithGaugeDirection sets the gauge arc's gradient order: GaugeRedToGreen
+// when higher values are better (scores, success rates). The default,
+// GaugeGreenToRed, suits utilization metrics (CPU, memory, queue depth).
+func WithGaugeDirection(d GaugeDirection) GaugeOption {
+	return func(m *Metric) { m.gaugeDir = d }
+}
+
+// Register declares a custom metric. Safe to call before Start. opts apply
+// after the metric is created (e.g. WithGaugeDirection for gauge gradients).
+func (r *Registry) Register(name string, t MetricType, desc string, labels []string, bounds []float64, gaugeMin, gaugeMax float64, opts ...GaugeOption) *Metric {
 	r.mu.RLock()
 	if existing, ok := r.metrics[name]; ok {
 		r.mu.RUnlock()
@@ -262,6 +274,9 @@ func (r *Registry) Register(name string, t MetricType, desc string, labels []str
 	r.mu.RUnlock()
 
 	m := newMetric(name, t, desc, labels, bounds, gaugeMin, gaugeMax)
+	for _, o := range opts {
+		o(m)
+	}
 	r.mu.Lock()
 	if len(r.metrics) >= r.cfg.MaxMetrics {
 		// Evict least-recently-used to bound cardinality.
@@ -323,10 +338,13 @@ func (r *Registry) Record(name string, value float64, labels ...Label) {
 
 // Start launches background ingestion + aggregation + export. The provided
 // context is stored on the Registry and governs graceful shutdown: cancelling
-// it triggers a final flush and stops all goroutines. Start is idempotent.
+// it triggers a final flush and stops all goroutines. Start is idempotent:
+// repeated calls are no-ops, so the context is stored exactly once — before
+// the loop goroutine spawns, which gives its later reads a happens-before
+// edge (writing it on every call raced with the running loop's r.ctx reads).
 func (r *Registry) Start(ctx context.Context) error {
-	r.ctx = ctx
 	if r.started.CompareAndSwap(false, true) {
+		r.ctx = ctx
 		// Capture baseline goroutine count before starting any background goroutines
 		r.GoroutineBaseline = runtime.NumGoroutine()
 		go r.loop()

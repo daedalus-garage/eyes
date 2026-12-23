@@ -227,19 +227,43 @@ func (r *Registry) AlertTemplatesHTTPHandler() http.Handler {
 
 // --- section rendering model -------------------------------------------------
 
-// sectionView is one rendered dashboard band: its id/name plus the fixed
-// blocks it places, in order. Pinned panels are placed client-side into the
-// band's body (the panel slots never exist in the server render), so panel
-// items are not part of a sectionView. Parent carries nesting: a band renders
-// inside the band its Parent names, at unlimited depth.
+// sectionItemView is one renderable item of a band: the persisted id plus the
+// parsed fields its template branch needs. Kind selects the template:
+// "block" for the well-known fixed blocks, a runtime unit id for the runtime
+// charts, "hist" for a histogram-metric chart, "ep" for an endpoint chart;
+// panel items never reach the server render (placed client-side).
+type sectionItemView struct {
+	ID   string
+	Size string // effective span: the item's saved size, else the unit default
+	Kind string
+	// BlockActions gates the block's own w×h config row: chart units and
+	// self-sized blocks (internals) carry it; blocks whose content is a card
+	// grid (all-metrics, hooks) don't — their cards own the sizing, and a
+	// second config row over the first card reads as a duplicate.
+	BlockActions bool
+	// Hist fields, filled for Kind "hist": the metric's name/description and
+	// its bucket bounds preformatted for the legend.
+	HistName   string
+	HistDesc   string
+	HistBounds []string
+	// Endpoint fields, filled for Kind "ep".
+	EpMethod string
+	EpPath   string
+}
+
+// sectionView is one rendered dashboard band: its id/name plus the rendered
+// items (blocks, chart units), in order. Pinned panels are placed client-side
+// into the band's body (the panel slots never exist in the server render), so
+// panel items are not part of a sectionView. Parent carries nesting: a band
+// renders inside the band its Parent names, at unlimited depth.
 type sectionView struct {
 	ID        string
 	Name      string
-	Items     []struct{ ID, Size string } // well-known block ids with optional per-item grid span, render order
-	Hidden    bool     // nothing to show yet: no rendered blocks and no panel items
-	Parent    string   // section id this band nests under; empty = top level
-	Timeframe string   // chart-window override for this band; empty = follow global
-	hasPanels bool     // panel items exist (placed client-side), keeping the band visible
+	Items     []sectionItemView
+	Hidden    bool   // nothing to show yet: no rendered blocks and no panel items
+	Parent    string // section id this band nests under; empty = top level
+	Timeframe string // chart-window override for this band; empty = follow global
+	hasPanels bool   // panel items exist (placed client-side), keeping the band visible
 }
 
 // secRender is one node of the recursive render tree: the band plus the page
@@ -252,33 +276,136 @@ type secRender struct {
 }
 
 // buildSectionViews resolves the effective section list into renderable
-// bands. Blocks whose content is unavailable are dropped (runtime health
-// without runtime metrics, hooks without hook metrics); a band left without
-// any content starts hidden until the client places panels into it.
-func buildSectionViews(secs []DashboardSection, runtimeEnabled bool, hookCards []metricCard) []sectionView {
+// bands. The list must already be composite-expanded (expandSections).
+// Content that is unavailable right now is dropped: the runtime units without
+// runtime metrics, the hooks block without hook metrics, a histogram unit
+// whose metric is gone, an endpoint unit whose endpoint has no traffic. A
+// band left without any content starts hidden until the client places panels
+// into it.
+func buildSectionViews(secs []DashboardSection, runtimeEnabled bool, hookCards []metricCard, snaps []MetricSnapshot, eps []EndpointLatencySnapshot) []sectionView {
+	histSnaps, epKeys := unitIndexes(snaps, eps)
 	out := make([]sectionView, 0, len(secs))
 	for _, s := range secs {
 		v := sectionView{ID: s.ID, Name: s.Name, Parent: s.Parent, Timeframe: s.Timeframe}
-		hasPanels := false
 		for _, item := range s.Items {
-			id := item.ID
-			if !wellKnownBlocks[id] {
-				hasPanels = true // panel ids are placed client-side
+			view, ok := sectionItemFor(item, runtimeEnabled, len(hookCards) > 0, histSnaps, epKeys)
+			if ok {
+				v.Items = append(v.Items, view)
 				continue
 			}
-			if id == BlockRuntimeHealth && !runtimeEnabled {
-				continue
+			if !wellKnownBlocks[item.ID] && unitIDKind(item.ID) == "" {
+				v.hasPanels = true // panel ids are placed client-side
 			}
-			if id == BlockHooks && len(hookCards) == 0 {
-				continue
-			}
-			v.Items = append(v.Items, struct{ ID, Size string }{id, item.Size})
 		}
-		v.hasPanels = hasPanels
-		v.Hidden = len(v.Items) == 0 && !hasPanels
+		v.Hidden = len(v.Items) == 0 && !v.hasPanels
 		out = append(out, v)
 	}
 	return out
+}
+
+// unitIndexes builds the availability lookups the unit resolvers use: the
+// histogram metrics' snapshots by name, and the tracked endpoint keys
+// (method\tPATH).
+func unitIndexes(snaps []MetricSnapshot, eps []EndpointLatencySnapshot) (map[string]MetricSnapshot, map[string]bool) {
+	histSnaps := make(map[string]MetricSnapshot, len(snaps))
+	for _, s := range snaps {
+		if s.Type == "histogram" {
+			histSnaps[s.Name] = s
+		}
+	}
+	epKeys := make(map[string]bool, len(eps))
+	for _, e := range eps {
+		epKeys[e.Method+"\t"+e.Path] = true
+	}
+	return histSnaps, epKeys
+}
+
+// sectionItemFor renders one persisted item into its view: the well-known
+// blocks, the chart units (availability-filtered), or — reported as not-ok —
+// a panel id (placed client-side, the band stays visible for it).
+func sectionItemFor(item DashboardSectionItem, runtimeEnabled, hookOK bool, histSnaps map[string]MetricSnapshot, epKeys map[string]bool) (sectionItemView, bool) {
+	if wellKnownBlocks[item.ID] {
+		return blockItemView(item.ID, item.Size, hookOK)
+	}
+	switch unitIDKind(item.ID) {
+	case UnitRTMemory, UnitRTCPU, UnitRTGoroutines, UnitIntSeries, UnitIntDropped, UnitIntCap, UnitIntCardTable:
+		return fixedUnitView(item.ID, item.Size, runtimeEnabled)
+	case "hist":
+		return histItemView(item.ID, item.Size, histSnaps)
+	case "ep":
+		return epItemView(item.ID, item.Size, epKeys)
+	}
+	return sectionItemView{}, false
+}
+
+// fixedUnitView resolves a fixed-set chart unit (runtime or internals):
+// runtime units drop while runtime metrics are disabled (internals units
+// always render), each sized with its unit default when the item has none.
+func fixedUnitView(id, size string, runtimeEnabled bool) (sectionItemView, bool) {
+	isRuntime := id == UnitRTMemory || id == UnitRTCPU || id == UnitRTGoroutines
+	if isRuntime && !runtimeEnabled {
+		return sectionItemView{}, false
+	}
+	if size == "" {
+		size = unitDefaultSizes[id]
+	}
+	return sectionItemView{ID: id, Size: size, Kind: id, BlockActions: true}, true
+}
+
+// blockItemView resolves a well-known block's view: dropped when its content
+// is unavailable (hooks without hook metrics) or when it is a legacy chart
+// composite that expansion somehow missed (defensive — nothing renderable).
+// Card-grid blocks (all-metrics, hooks) carry no block-level config row —
+// their cards own the sizing; internals, whose content has no per-card
+// config, keeps it.
+func blockItemView(id, size string, hookOK bool) (sectionItemView, bool) {
+	if id == BlockHooks && !hookOK {
+		return sectionItemView{}, false
+	}
+	if isCompositeBlock(id) {
+		return sectionItemView{}, false
+	}
+	return sectionItemView{ID: id, Size: size, Kind: "block", BlockActions: id == BlockInternals}, true
+}
+
+// histItemView resolves a histogram unit: dropped when its metric is gone
+// (or has no snapshot), carrying the metric's description and preformatted
+// legend bounds.
+func histItemView(id, size string, histSnaps map[string]MetricSnapshot) (sectionItemView, bool) {
+	name := strings.TrimPrefix(id, UnitHistPrefix)
+	snap, ok := histSnaps[name]
+	if !ok {
+		return sectionItemView{}, false
+	}
+	if size == "" {
+		size = "8x4"
+	}
+	// Legend bounds mirror what the client derived from the data snapshots
+	// before the units existed: every non-overflow bucket's upper bound, in
+	// order.
+	bounds := make([]string, 0, len(snap.Buckets))
+	for _, b := range snap.Buckets {
+		if !b.Overflow {
+			bounds = append(bounds, fmtBound(b.UpperBound))
+		}
+	}
+	return sectionItemView{
+		ID: id, Size: size, Kind: "hist", BlockActions: true,
+		HistName: name, HistDesc: snap.Description, HistBounds: bounds,
+	}, true
+}
+
+// epItemView resolves an endpoint unit: dropped for a malformed id or an
+// endpoint that no longer has traffic.
+func epItemView(id, size string, epKeys map[string]bool) (sectionItemView, bool) {
+	method, path, ok := parseEPUnitID(id)
+	if !ok || !epKeys[method+"\t"+path] {
+		return sectionItemView{}, false
+	}
+	if size == "" {
+		size = "4x4"
+	}
+	return sectionItemView{ID: id, Size: size, Kind: "ep", BlockActions: true, EpMethod: method, EpPath: path}, true
 }
 
 // sectionTree links the flat view list into renderable roots: each band nests
@@ -335,10 +462,16 @@ func (r *Registry) metricsPageData(snaps []MetricSnapshot, secs []DashboardSecti
 	if intervalMs <= 0 {
 		intervalMs = 5000
 	}
-	hookCards := buildHookCards(snaps)
+	hookCards := buildHookCards(snaps, opts.CardSizes)
 	r.dashMu.Lock()
 	tf := r.dash.Timeframe
 	r.dashMu.Unlock()
+	// Legacy chart composites render as their individual chart units; on the
+	// dashboard page, units that exist but are placed nowhere (a histogram
+	// metric registered after the layout was saved, an endpoint seen since)
+	// join the last band of their family, so new charts are never invisible.
+	// Embeds render the placed units only.
+	secs = r.expandSections(secs, !embed)
 	secsJSON, err := json.Marshal(secs)
 	if err != nil {
 		secsJSON = []byte("[]")
@@ -363,8 +496,8 @@ func (r *Registry) metricsPageData(snaps []MetricSnapshot, secs []DashboardSecti
 		"Embed":             embed,
 	}
 	// The section tree carries the page data down the recursion, so the
-	// block templates keep reading it as $ at any depth.
-	data["Sections"] = sectionTree(buildSectionViews(secs, r.cfg.RuntimeMetrics.Enabled, hookCards), data)
+	// block/unit templates keep reading it as $ at any depth.
+	data["Sections"] = sectionTree(buildSectionViews(secs, r.cfg.RuntimeMetrics.Enabled, hookCards, snaps, r.EndpointLatency()), data)
 	return data
 }
 
@@ -390,6 +523,8 @@ func (r *Registry) metricsPageHandler() http.Handler {
 
 // metricsDataHandler returns either a full JSON snapshot (for HTMX fragments
 // or programmatic clients) or an HTML fragment depending on Accept header.
+// format=cards serves the UI card projection as JSON: the dashboard's poller
+// patches card values from it in place (no grid HTML swap per poll).
 func (r *Registry) metricsDataHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		name := req.URL.Query().Get("metric")
@@ -399,6 +534,10 @@ func (r *Registry) metricsDataHandler() http.Handler {
 				return
 			}
 			http.NotFound(w, req)
+			return
+		}
+		if req.URL.Query().Get("format") == "cards" {
+			writeJSON(w, buildCardsOpts(r.Snapshots(), r.cardOptions()))
 			return
 		}
 		if wantsJSON(req) {
@@ -482,16 +621,22 @@ func historyDuration(w http.ResponseWriter, q url.Values) (time.Duration, bool) 
 	return d, true
 }
 
-// hooksDataHandler returns hook metrics as HTML fragment for HTMX
+// hooksDataHandler returns hook metrics as JSON (raw or the card projection
+// for the in-place poller) or an HTML fragment for HTMX.
 func (r *Registry) hooksDataHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		cards := func() []metricCard { return buildHookCards(r.Snapshots(), r.cardOptions().CardSizes) }
+		if req.URL.Query().Get("format") == "cards" {
+			writeJSON(w, cards())
+			return
+		}
 		if wantsJSON(req) {
-			writeJSON(w, buildHookCards(r.Snapshots()))
+			writeJSON(w, cards())
 			return
 		}
 		// HTMX HTML fragment
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = chartsTpl.Execute(w, buildHookCards(r.Snapshots()))
+		_ = chartsTpl.Execute(w, cards())
 	})
 }
 
@@ -630,39 +775,40 @@ func (r *Registry) alertTemplatesHandler() http.HandlerFunc {
 
 // metricCard is the UI-facing projection of a MetricSnapshot. It carries
 // pre-formatted strings, the effective body view, and semantic style tokens so
-// the templates stay logic-free.
+// the templates stay logic-free. The JSON tags are the stable contract for the
+// ?format=cards poll: the dashboard patches card DOM from this payload in
+// place instead of swapping grid HTML (see pollCards in dashboard.js).
 type metricCard struct {
-	Snapshot     MetricSnapshot
-	Badge        string // COUNTER / GAUGE / HISTOGRAM
-	BadgeTone    string // badge tone token: counter / gauge / histogram / unknown
-	View         string // body view: http / bars / gauge / number
-	Size         string // chart-grid span "WxH" (e.g. "8x4": 8 of 12 columns, 4 row units); "" default cell
-	DisplayValue string // formatted numeric value
-	Unit         string // value unit label
-	Hook         bool   // rendered in the Hooks grid (not pinnable — it has no All Metrics card)
-	Bars         []histBar
-	HTTPColumns  []httpColumn // for the HTTP status card
-	HTTPView     string       // status card column set: breakdown / totals
+	Snapshot     MetricSnapshot `json:"snapshot"`
+	Badge        string         `json:"badge"`         // COUNTER / GAUGE / HISTOGRAM
+	BadgeTone    string         `json:"badge_tone"`    // badge tone token: counter / gauge / histogram / unknown
+	View         string         `json:"view"`          // body view: http / bars / gauge / number
+	Size         string         `json:"size"`          // chart-grid span "WxH" (e.g. "8x4": 8 of 12 columns, 4 row units); "" default cell
+	DisplayValue string         `json:"display_value"` // formatted numeric value
+	Unit         string         `json:"unit"`          // value unit label
+	Bars         []histBar      `json:"bars,omitempty"`
+	HTTPColumns  []httpColumn   `json:"http_columns,omitempty"` // for the HTTP status card
+	HTTPView     string         `json:"http_view"`              // status card column set: breakdown / totals
 	// Gauge-specific fields
-	NeedlePct int     // 0..100 needle position for gauges
-	NeedleDeg float64 // -90..+90 SVG rotation matching NeedlePct across the dial arc
-	MinValue  float64 // minimum value for gauge scale
-	MaxValue  float64 // maximum value for gauge scale
+	NeedlePct int     `json:"needle_pct"` // 0..100 needle position for gauges
+	NeedleDeg float64 `json:"needle_deg"` // -90..+90 SVG rotation matching NeedlePct across the dial arc
+	MinValue  float64 `json:"min_value"`  // minimum value for gauge scale
+	MaxValue  float64 `json:"max_value"`  // maximum value for gauge scale
 }
 
 type histBar struct {
-	HeightPct int    // 0..100 relative to the busiest bucket
-	Label     string // tooltip text, e.g. "≤0.005s: 50"
-	Axis      string // axis label, e.g. "0.005" or "+Inf"
-	Zero      bool   // empty bucket: rendered as a 1px hollow tick, not a bar
+	HeightPct int    `json:"height_pct"` // 0..100 relative to the busiest bucket
+	Label     string `json:"label"`      // tooltip text, e.g. "≤0.005s: 50"
+	Axis      string `json:"axis"`       // axis label, e.g. "0.005" or "+Inf"
+	Zero      bool   `json:"zero"`       // empty bucket: rendered as a 1px hollow tick, not a bar
 }
 
 type httpColumn struct {
-	Label        string // e.g., "2xx", "3xx", "4xx", "5xx", "total"
-	Value        float64
-	DisplayValue string // formatted value
-	HeightPct    int    // 0..100 relative to total
-	Tone         string // column tone token: s2xx / s3xx / s4xx / s5xx / total / errors
+	Label        string  `json:"label"`         // e.g., "2xx", "3xx", "4xx", "5xx", "total"
+	Value        float64 `json:"value"`         //
+	DisplayValue string  `json:"display_value"` // formatted value
+	HeightPct    int     `json:"height_pct"`    // 0..100 relative to total
+	Tone         string  `json:"tone"`          // column tone token: s2xx / s3xx / s4xx / s5xx / total / errors
 }
 
 // cardOptions carries the persisted dashboard customization into the card
@@ -671,7 +817,7 @@ type httpColumn struct {
 // server defaults.
 type cardOptions struct {
 	HTTPView  string
-	CardSizes map[string]string // metric name -> grid span "WxH"
+	CardSizes map[string]string         // metric name -> grid span "WxH"
 	panels    map[string]DashboardPanel // keyed by metric name
 }
 
@@ -862,23 +1008,30 @@ func buildCardsOpts(snaps []MetricSnapshot, o cardOptions) []metricCard {
 		cards = append(cards, c)
 	}
 
-	// Add HTTP request card first if any HTTP metrics exist
+	// Add HTTP request card first if any HTTP metrics exist. Its default
+	// span is the full row, but a saved card_sizes entry (the card's own
+	// width×height dropdowns) overrides it like every other card.
 	if httpCards := buildHTTPCardView(snaps, o.HTTPView); httpCards != nil {
+		if size := o.CardSizes["http_requests_total"]; size != "" {
+			httpCards[0].Size = size
+		}
 		cards = append(httpCards, cards...)
 	}
 
 	return cards
 }
 
-// buildHookCards creates cards for hook-related metrics
-func buildHookCards(snaps []MetricSnapshot) []metricCard {
+// buildHookCards creates cards for hook-related metrics. cardSizes gives
+// individual hook cards their saved span (the same per-metric map the All
+// Metrics cards read — a card's size is the metric's, not the surface's).
+func buildHookCards(snaps []MetricSnapshot, cardSizes map[string]string) []metricCard {
 	cards := make([]metricCard, 0, len(snaps))
 	for _, s := range snaps {
 		if !isHookMetric(s.Name) {
 			continue
 		}
-		c := metricCard{Snapshot: s, Hook: true}
-		applyCardDefaults(&c, s, DashboardPanel{}, nil)
+		c := metricCard{Snapshot: s}
+		applyCardDefaults(&c, s, DashboardPanel{Size: cardSizes[s.Name]}, nil)
 		cards = append(cards, c)
 	}
 	return cards
@@ -1248,6 +1401,12 @@ const dashboardSrc = `<!DOCTYPE html>
       {{range $tf := $.Data.Timeframes}}<option value="{{$tf}}"{{if eq $tf $secTf}} selected{{end}}>{{$tf}}</option>{{end}}
     </select>
     <span class="sec-rule"></span>
+    {{if not $.Data.Embed}}
+    <!-- Edit-mode delete: removing a band removes its items with it; a band
+         holding items asks first. Sits left of the collapse chevron and must
+         not trip the header's collapse click target. -->
+    <button type="button" class="sec-del edit-only" title="Delete section (and its items)" aria-label="Delete section {{.Name}}" onclick="deleteSection(event, this)">&#215;</button>
+    {{end}}
     <svg class="sec-chev" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>
   </div>
   {{if not $.Data.Embed}}
@@ -1257,28 +1416,33 @@ const dashboardSrc = `<!DOCTYPE html>
   {{end}}
   <div class="sec-body">
     {{range .Items}}
-    <div class="sec-block{{if .Size}} card-{{.Size}}{{end}}" data-block="{{.ID}}" draggable="true">
-      {{if not $.Data.Embed}}
+    <div class="sec-block{{if .Size}} card-{{.Size}}{{end}}{{if ne .Kind "block"}} unit{{end}}" data-block="{{.ID}}" draggable="true">
+      {{if and (not $.Data.Embed) .BlockActions}}
       <span class="block-actions edit-only">
-        <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.ID}} earlier" onclick="moveSectionItem(this,-1)">&larr;</button>
-        <button type="button" class="move-btn" title="move later" aria-label="Move {{.ID}} later" onclick="moveSectionItem(this,1)">&rarr;</button>
         <select class="block-size block-cols" title="block width: chart-grid columns" aria-label="Block width" onchange="setBlockSize(this)">
-          <option value="">w</option>
+          <option value="">auto</option>
           {{range $.Data.PanelCols}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
         <span class="block-size-x" aria-hidden="true">×</span>
         <select class="block-size block-rows" title="block height: 4rem grid rows" aria-label="Block height" onchange="setBlockSize(this)">
-          <option value="">h</option>
+          <option value="">auto</option>
           {{range $.Data.PanelRows}}<option value="{{.}}">{{.}}</option>{{end}}
         </select>
-      {{end}}
       </span>
-      {{if eq .ID "runtime-health"}}{{template "block-runtime" $.Data}}
-      {{else if eq .ID "histogram"}}{{template "block-histogram" $.Data}}
-      {{else if eq .ID "hooks"}}{{template "block-hooks" $.Data}}
-      {{else if eq .ID "all-metrics"}}{{template "block-all-metrics" $.Data}}
-      {{else if eq .ID "endpoint-latency"}}{{template "block-endpoints" $.Data}}
-      {{else if eq .ID "internals"}}{{template "block-internals" $.Data}}
+      {{end}}
+      {{if eq .Kind "rt-memory"}}{{template "unit-rt-memory" $.Data}}
+      {{else if eq .Kind "rt-cpu"}}{{template "unit-rt-cpu" $.Data}}
+      {{else if eq .Kind "rt-goroutines"}}{{template "unit-rt-goroutines" $.Data}}
+      {{else if eq .Kind "hist"}}{{template "unit-hist" .}}
+      {{else if eq .Kind "ep"}}{{template "unit-ep" .}}
+      {{else if eq .Kind "int-series"}}{{template "unit-int-series" $.Data}}
+      {{else if eq .Kind "int-dropped"}}{{template "unit-int-dropped" $.Data}}
+      {{else if eq .Kind "int-cap"}}{{template "unit-int-cap" $.Data}}
+      {{else if eq .Kind "int-table"}}{{template "unit-int-table" $.Data}}
+      {{else if eq .Kind "block"}}
+        {{if eq .ID "hooks"}}{{template "block-hooks" $.Data}}
+        {{else if eq .ID "all-metrics"}}{{template "block-all-metrics" $.Data}}
+        {{end}}
       {{end}}
     </div>
     {{end}}
@@ -1299,16 +1463,16 @@ const dashboardSrc = `<!DOCTYPE html>
         }
      }"
      x-show="$store.ui.add" x-cloak
-     class="modal-overlay" @keydown.escape.window="$store.ui.add=false">
+     class="modal-overlay" @keydown.escape.window="$store.ui.add=false"
+     @click.self="$store.ui.add=false">
   <div class="modal modal-sm">
     <h3 class="modal-title">Add chart from metric</h3>
     <input type="text" placeholder="search metrics..." x-model="$store.ui.name" autofocus
-           @keydown.enter="addChart()" class="input">
+           @keydown.enter="addChart()" class="input modal-search">
     <div class="form-cols">
       <div class="field">
         <label class="field-label" for="add-chart-type">Chart type</label>
         <select id="add-chart-type" class="input">
-          <option value="">default</option>
           <option value="line">line</option>
           <option value="bars">bars</option>
           <option value="gauge">gauge</option>
@@ -1316,18 +1480,35 @@ const dashboardSrc = `<!DOCTYPE html>
         </select>
       </div>
       <div class="field">
+        <label class="field-label" for="add-chart-section">Section</label>
+        <!-- Options are the dashboard's current sections, filled client-side
+             at open time; leaving it unselected appends the chart at the
+             bottom of the default band. "new section" swaps to a name input:
+             a committed name creates a fresh band at the bottom of the page
+             for this chart; blurring it empty returns the button. -->
+        <select id="add-chart-section" class="input" aria-label="Section">
+          <option value="">—</option>
+        </select>
+        <div class="row-tight">
+          <button type="button" id="new-section-btn" class="btn" onclick="startNewSection()">new section</button>
+          <input type="text" id="new-section-input" class="input" placeholder="section name" maxlength="200" style="display:none" aria-label="New section name"
+                 onkeydown="if (event.key === 'Enter') { event.preventDefault(); commitNewSection(true); }" onblur="commitNewSection(false)">
+        </div>
+      </div>
+    </div>
+    <div class="form-cols">
+      <div class="field">
         <label class="field-label" for="add-chart-cols">Size</label>
-        <!-- Paired width×height dropdowns: each axis picks independently,
-             both set = a canonical "WxH" span (12-column grid, 4rem rows);
-             either left unset = the chart's default span. -->
+        <!-- Paired width×height dropdowns; each leading entry ("auto")
+             keeps the chart's per-kind default span. -->
         <div class="row-tight">
           <select id="add-chart-cols" class="input" title="chart width: columns of the 12-column grid" aria-label="Chart width">
-            <option value="">w</option>
+            <option value="">auto</option>
             {{range .PanelCols}}<option value="{{.}}">{{.}}</option>{{end}}
           </select>
           <span class="pin-size-x" aria-hidden="true">×</span>
           <select id="add-chart-rows" class="input" title="chart height: 4rem grid rows" aria-label="Chart height">
-            <option value="">h</option>
+            <option value="">auto</option>
             {{range .PanelRows}}<option value="{{.}}">{{.}}</option>{{end}}
           </select>
         </div>
@@ -1476,125 +1657,105 @@ const dashboardSrc = `<!DOCTYPE html>
 </body>
 </html>
 
-{{define "block-runtime"}}
-<!-- Runtime Health: time-series charts for memory, CPU, goroutines.
-     The charts fetch with the band's effective timeframe (the band header
-     selector, else the dashboard-global one); the per-block pill row this
-     block used to carry was superseded by those selectors. -->
-<div x-data="runtimeHealth()" x-cloak>
-
-  <!-- Runtime charts container for drag-to-reorder. Cards carry the
-       rt-card class so the drop handler selects exactly the card elements
-       (never their inner header/legend divs). Drag and button moves derive
-       indexes from the element's current position, so they stay correct
-       after a reorder. -->
-  <div id="runtime-charts" class="stack">
-    <!-- Memory Overview (full width) -->
-    <div draggable="true"
-         @dragstart="start($event)" @dragover.prevent @drop="drop($event)" @dragend="dragEnd($event)"
-         class="card card-grab rt-card">
-      <div class="card-sub">
-        <span class="card-name">Memory Overview</span>
-        <span class="move-btns edit-only">
-          <button type="button" class="move-btn" title="move earlier" aria-label="Move Memory Overview earlier" @click="move($event,-1)">&larr;</button>
-          <button type="button" class="move-btn" title="move later" aria-label="Move Memory Overview later" @click="move($event,1)">&rarr;</button>
-        </span>
-        <div class="row-tight meta">
-          <span>sys: <span x-text="fmtBytes(currentSysBytes)"></span></span>
-          <span>heap: <span x-text="fmtBytes(currentHeapInuse)"></span></span>
-          <span>alloc: <span x-text="fmtBytes(currentMem)"></span></span>
-          <span>obj: <span x-text="fmtCount(currentHeapObj)"></span></span>
-        </div>
-      </div>
-      <canvas id="rt-mem" class="chart-canvas" height="100" role="img"
-              aria-label="Memory overview time-series chart: sys, heap in use, and alloc bytes, with heap objects on the right axis"></canvas>
-      <div class="chart-legend">
-        <span class="legend-accent">sys bytes</span>
-        <span class="legend-teal">heap inuse</span>
-        <span class="legend-blue">alloc bytes</span>
-        <span class="legend-amber">heap objects (right)</span>
-      </div>
+{{define "unit-rt-memory"}}
+<!-- Memory Overview chart unit: sys / heap-in-use / alloc bytes on the left
+     axis, heap objects on the right. Fetches with the band's effective
+     timeframe (band header selector, else the dashboard-global one). -->
+<div x-data="rtMemoryChart()" x-cloak class="card card-grab rt-card">
+  <div class="card-sub">
+    <span class="card-name">Memory Overview</span>
+    <div class="row-tight meta">
+      <span>sys: <span x-text="fmtBytes(currentSysBytes)"></span></span>
+      <span>heap: <span x-text="fmtBytes(currentHeapInuse)"></span></span>
+      <span>alloc: <span x-text="fmtBytes(currentMem)"></span></span>
+      <span>obj: <span x-text="fmtCount(currentHeapObj)"></span></span>
     </div>
-
-    <!-- CPU and Goroutines in grid -->
-    <div class="grid grid-half">
-      <!-- CPU -->
-      <div draggable="true"
-           @dragstart="start($event)" @dragover.prevent @drop="drop($event)" @dragend="dragEnd($event)"
-           class="card card-grab rt-card">
-        <div class="card-sub">
-          <span class="card-name">CPU Usage</span>
-          <span class="move-btns edit-only">
-            <button type="button" class="move-btn" title="move earlier" aria-label="Move CPU Usage earlier" @click="move($event,-1)">&larr;</button>
-            <button type="button" class="move-btn" title="move later" aria-label="Move CPU Usage later" @click="move($event,1)">&rarr;</button>
-          </span>
-          <span class="card-name" x-text="cpuPct.toFixed(1) + '%'"></span>
-        </div>
-        <canvas id="rt-cpu" class="chart-canvas" height="120" role="img"
-                aria-label="CPU usage time-series chart with goroutines on the right axis"></canvas>
-        <div class="chart-legend">
-          <span>cpu %</span><span>goroutines (right)</span>
-        </div>
-      </div>
-      <!-- Goroutines -->
-      <div draggable="true"
-           @dragstart="start($event)" @dragover.prevent @drop="drop($event)" @dragend="dragEnd($event)"
-           class="card card-grab rt-card">
-        <div class="card-sub">
-          <span class="card-name">App Goroutines</span>
-          <span class="move-btns edit-only">
-            <button type="button" class="move-btn" title="move earlier" aria-label="Move App Goroutines earlier" @click="move($event,-1)">&larr;</button>
-            <button type="button" class="move-btn" title="move later" aria-label="Move App Goroutines later" @click="move($event,1)">&rarr;</button>
-          </span>
-          <span class="card-name" x-text="currentGoro"></span>
-        </div>
-        <canvas id="rt-goro" class="chart-canvas" height="120" role="img"
-                aria-label="Goroutines time-series chart"></canvas>
-      </div>
-    </div>
+  </div>
+  <canvas id="rt-mem" class="chart-canvas" height="100" role="img"
+          aria-label="Memory overview time-series chart: sys, heap in use, and alloc bytes, with heap objects on the right axis"></canvas>
+  <div class="chart-legend">
+    <span class="legend-accent">sys bytes</span>
+    <span class="legend-teal">heap inuse</span>
+    <span class="legend-blue">alloc bytes</span>
+    <span class="legend-amber">heap objects (right)</span>
   </div>
 </div>
 {{end}}
 
-{{define "block-histogram"}}
-<!-- Histogram Time-Series: bucket distribution evolution over time, fetched
-     with the band's effective timeframe (band header selector, else global). -->
-<div x-data="histogramTimeSeries()" class="section-histogram" x-cloak>
+{{define "unit-rt-cpu"}}
+<!-- CPU Usage chart unit: cpu percent with goroutines overlaid on the right
+     axis. Fetches with the band's effective timeframe. -->
+<div x-data="rtCpuChart()" x-cloak class="card card-grab rt-card">
+  <div class="card-sub">
+    <span class="card-name">CPU Usage</span>
+    <span class="card-name" x-text="cpuPct.toFixed(1) + '%'"></span>
+  </div>
+  <canvas id="rt-cpu" class="chart-canvas" height="120" role="img"
+          aria-label="CPU usage time-series chart with goroutines on the right axis"></canvas>
+  <div class="chart-legend">
+    <span>cpu %</span><span>goroutines (right)</span>
+  </div>
+</div>
+{{end}}
 
-  <!-- Histogram charts grid -->
-  <div id="histogram-timeseries" class="grid grid-half-lg">
-    <template x-for="metric in histogramMetrics" :key="metric.name">
-      <div class="card card-static">
-        <div class="card-sub">
-          <span class="card-name card-name-accent" x-text="metric.name"></span>
-          <span class="card-name" x-text="metric.description"></span>
-        </div>
-        <canvas :id="'hist-ts-' + metric.name" class="chart-canvas" height="150" role="img"
-                :aria-label="metric.name + ' bucket distribution over time'"></canvas>
-        <div class="chart-legend-bucket">
-          <template x-for="(bound, index) in metric.bounds" :key="index">
-            <span :style="'color:' + getBucketColor(index)" x-text="'≤' + formatBound(bound)"></span>
-          </template>
-        </div>
+{{define "unit-rt-goroutines"}}
+<!-- App Goroutines chart unit. Fetches with the band's effective timeframe. -->
+<div x-data="rtGoroChart()" x-cloak class="card card-grab rt-card">
+  <div class="card-sub">
+    <span class="card-name">App Goroutines</span>
+    <span class="card-name" x-text="currentGoro"></span>
+  </div>
+  <canvas id="rt-goro" class="chart-canvas" height="120" role="img"
+          aria-label="Goroutines time-series chart"></canvas>
+</div>
+{{end}}
+
+{{define "unit-hist"}}
+<!-- One histogram metric's bucket-distribution-over-time chart unit. The
+     legend bounds render server-side from the snapshot; histUnit() colors
+     them with the shared bucket palette and draws the stacked area. -->
+<div x-data="histUnit()" data-name="{{.HistName}}" x-cloak class="card card-static">
+  <div class="card-sub">
+    <span class="card-name card-name-accent">{{.HistName}}</span>
+    <span class="card-name">{{.HistDesc}}</span>
+  </div>
+  <canvas id="hist-ts-{{.HistName}}" class="chart-canvas" height="150" role="img"
+          aria-label="{{.HistName}} bucket distribution over time"></canvas>
+  <div class="chart-legend-bucket">
+    {{range .HistBounds}}<span>{{.}}</span>{{end}}
+  </div>
+</div>
+{{end}}
+
+{{define "unit-ep"}}
+<!-- One endpoint's p50 / p95 / p99 latency chart unit. epUnit() polls the
+     shared /metrics/endpoints payload and fills this unit's values; the
+     unit's placement and size live in the section layout like every chart. -->
+<div x-data="epUnit()" data-method="{{.EpMethod}}" data-path="{{.EpPath}}" class="card card-grab">
+  <div class="card-head">
+    <span class="badge badge-method" x-text="method"></span>
+    <span class="card-name nowrap" x-text="path"></span>
+  </div>
+  <div class="ep-meta"><span x-text="d.count"></span> requests · avg <span x-text="fmt(d.avg)"></span>s</div>
+  <div class="ep-chart">
+    <template x-for="p in [{k:'p50',v:d.p50,c:'ep-bar-p50'},{k:'p95',v:d.p95,c:'ep-bar-p95'},{k:'p99',v:d.p99,c:'ep-bar-p99'}]" :key="p.k">
+      <div class="ep-col">
+        <div class="ep-col-bar" :class="p.c" :style="'height:'+h(p.v)+'%'"></div>
+        <span class="ep-col-tip" x-text="fmt(p.v)+'s'"></span>
       </div>
     </template>
   </div>
-
-  <!-- Empty state -->
-  <div x-show="histogramMetrics.length === 0" class="empty-state">
-    <p class="empty-title">No histogram metrics with time-series data found.</p>
-    <p class="empty-hint">Histogram metrics will appear here after data collection begins.</p>
+  <div class="ep-legend">
+    <span class="legend-accent">p50</span><span class="legend-amber">p95</span><span class="legend-rose">p99</span>
   </div>
 </div>
 {{end}}
 
 {{define "block-hooks"}}
-<!-- Hooks: webhook and lifecycle hook metrics -->
+<!-- Hooks: webhook and lifecycle hook metrics. Values refresh via the JSON
+     card poller (pollCards); HTMX swaps run only for structural edits. -->
 <div x-data="hooksSection()">
-  <div id="hooks"
-       hx-get="/metrics/hooks"
-       hx-trigger="every {{$.PollMs}}ms [!document.body.dataset.paused && !document.body.dataset.hidden]"
-       hx-swap="innerHTML">
+  <div id="hooks">
     {{template "cards" $.HookCards}}
   </div>
 </div>
@@ -1602,118 +1763,85 @@ const dashboardSrc = `<!DOCTYPE html>
 
 {{define "block-all-metrics"}}
 <div>
-  <div id="charts"
-       hx-get="/metrics/data"
-       hx-trigger="every {{$.PollMs}}ms [!document.body.dataset.paused && !document.body.dataset.hidden]"
-       hx-swap="innerHTML">
+  <div id="charts">
     {{template "cards" $.Cards}}
   </div>
 </div>
 {{end}}
 
-{{define "block-endpoints"}}
-<!-- Endpoint latency: p50 / p95 / p99 per endpoint, polled as JSON,
-     drag-to-reorder with persisted order. -->
-<div x-data="endpointLatency()">
-  <div x-show="endpoints.length === 0" class="meta">no endpoint traffic yet.</div>
-  <div class="grid grid-cards">
-    <template x-for="(e, idx) in endpoints" :key="e.method + ' ' + e.path">
-      <div draggable="true"
-           @dragstart="start(idx)" @dragover.prevent @drop="drop(idx)" @dragend="drag=null"
-           :class="drag===idx ? 'dragging' : ''"
-           class="card card-grab">
-        <div class="card-head">
-          <span class="badge badge-method" x-text="e.method"></span>
-          <span class="card-name nowrap" x-text="e.path"></span>
-          <span class="move-btns edit-only">
-            <button type="button" class="move-btn" title="move earlier" :aria-label="'Move ' + e.path + ' earlier'" @click="move(idx,-1)">&larr;</button>
-            <button type="button" class="move-btn" title="move later" :aria-label="'Move ' + e.path + ' later'" @click="move(idx,1)">&rarr;</button>
-          </span>
-        </div>
-        <div class="ep-meta"><span x-text="e.count"></span> requests · avg <span x-text="fmt(e.avg)"></span>s</div>
-        <div class="ep-chart">
-          <template x-for="p in [{k:'p50',v:e.p50,c:'ep-bar-p50'},{k:'p95',v:e.p95,c:'ep-bar-p95'},{k:'p99',v:e.p99,c:'ep-bar-p99'}]" :key="p.k">
-            <div class="ep-col">
-              <div class="ep-col-bar" :class="p.c" :style="'height:'+h(e,p.v)+'%'"></div>
-              <span class="ep-col-tip" x-text="fmt(p.v)+'s'"></span>
-            </div>
-          </template>
-        </div>
-        <div class="ep-legend">
-          <span class="legend-accent">p50</span><span class="legend-amber">p95</span><span class="legend-rose">p99</span>
-        </div>
-      </div>
-    </template>
-  </div>
+{{define "unit-int-series"}}
+<!-- Total Series cardinality stat unit. -->
+<div x-data="cardinalityStat('series')" x-cloak class="stat-tile">
+  <div class="stat-label">Total Series</div>
+  <div class="stat-value" x-text="totalSeries"></div>
+  <div class="stat-sub">across <span x-text="metricCount"></span> metrics</div>
 </div>
 {{end}}
 
-{{define "block-internals"}}
-<!-- Internals: cardinality tracking and system stats -->
-<div x-data="cardinalityPanel({{$.MaxLabelSeries}})" x-cloak>
-  <div class="stack">
-    <!-- Summary cards -->
-    <div class="grid grid-cards">
-      <div class="stat-tile">
-        <div class="stat-label">Total Series</div>
-        <div class="stat-value" x-text="totalSeries"></div>
-        <div class="stat-sub">across <span x-text="metricCount"></span> metrics</div>
-      </div>
-      <div class="stat-tile">
-        <div class="stat-label">Total Dropped</div>
-        <div class="stat-value" :class="totalDropped > 0 ? 'stat-value-warn' : 'stat-value-ok'" x-text="totalDropped"></div>
-        <div class="stat-sub">samples rejected by guard</div>
-      </div>
-      <div class="stat-tile">
-        <div class="stat-label">Series Cap</div>
-        <div class="stat-value" x-text="maxSeries === 0 ? '∞' : maxSeries"></div>
-        <div class="stat-sub">per metric (<span x-text="maxSeries === 0 ? 'unlimited' : 'configured'"></span>)</div>
-      </div>
-    </div>
+{{define "unit-int-dropped"}}
+<!-- Total Dropped cardinality stat unit: samples rejected by the guard. -->
+<div x-data="cardinalityStat('dropped')" x-cloak class="stat-tile">
+  <div class="stat-label">Total Dropped</div>
+  <div class="stat-value" :class="totalDropped > 0 ? 'stat-value-warn' : 'stat-value-ok'" x-text="totalDropped"></div>
+  <div class="stat-sub">samples rejected by guard</div>
+</div>
+{{end}}
 
-    <!-- Per-metric detail table -->
-    <div class="data-card">
-      <div class="data-card-head">
-        <span class="meta">Per-Metric Cardinality</span>
-        <span class="meta-faint" x-text="metrics.length + ' metrics'"></span>
-      </div>
-      <div class="table-scroll">
-        <table class="data-table data-table-dashboard">
-          <thead>
+{{define "unit-int-cap"}}
+<!-- Series Cap stat unit: the configured per-metric label cap. -->
+<div x-data="cardinalityCap({{$.MaxLabelSeries}})" x-cloak class="stat-tile">
+  <div class="stat-label">Series Cap</div>
+  <div class="stat-value" x-text="maxSeries === 0 ? '∞' : maxSeries"></div>
+  <div class="stat-sub">per metric (<span x-text="maxSeries === 0 ? 'unlimited' : 'configured'"></span>)</div>
+</div>
+{{end}}
+
+{{define "unit-int-table"}}
+<!-- Per-metric cardinality table unit: one row per metric with its series
+     count, cap, dropped samples, and a usage meter. -->
+<div x-data="cardinalityPanel({{$.MaxLabelSeries}})" x-cloak>
+  <div class="data-card">
+    <div class="data-card-head">
+      <span class="meta">Per-Metric Cardinality</span>
+      <span class="meta-faint" x-text="metrics.length + ' metrics'"></span>
+    </div>
+    <div class="table-scroll">
+      <table class="data-table data-table-dashboard">
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th class="cell-num">Series</th>
+            <th class="cell-num">Cap</th>
+            <th class="cell-num">Dropped</th>
+            <th>Usage</th>
+          </tr>
+        </thead>
+        <tbody>
+          <template x-for="m in metrics" :key="m.metric_name">
             <tr>
-              <th>Metric</th>
-              <th class="cell-num">Series</th>
-              <th class="cell-num">Cap</th>
-              <th class="cell-num">Dropped</th>
-              <th>Usage</th>
+              <td class="cell-mono" x-text="m.metric_name"></td>
+              <td class="cell-num" x-text="m.series"></td>
+              <td class="cell-dim" x-text="m.max_series === 0 ? '∞' : m.max_series"></td>
+              <td class="cell-dim" :class="m.dropped > 0 ? 'cell-danger' : ''" x-text="m.dropped"></td>
+              <td>
+                <div class="meter">
+                  <div class="meter-fill"
+                       :class="usagePct(m) >= 90 ? 'meter-full' : usagePct(m) >= 70 ? 'meter-warn' : 'meter-ok'"
+                       :style="'width:' + Math.min(100, usagePct(m)) + '%'"></div>
+                </div>
+              </td>
             </tr>
-          </thead>
-          <tbody>
-            <template x-for="m in metrics" :key="m.metric_name">
-              <tr>
-                <td class="cell-mono" x-text="m.metric_name"></td>
-                <td class="cell-num" x-text="m.series"></td>
-                <td class="cell-dim" x-text="m.max_series === 0 ? '∞' : m.max_series"></td>
-                <td class="cell-dim" :class="m.dropped > 0 ? 'cell-danger' : ''" x-text="m.dropped"></td>
-                <td>
-                  <div class="meter">
-                    <div class="meter-fill"
-                         :class="usagePct(m) >= 90 ? 'meter-full' : usagePct(m) >= 70 ? 'meter-warn' : 'meter-ok'"
-                         :style="'width:' + Math.min(100, usagePct(m)) + '%'"></div>
-                  </div>
-                </td>
-              </tr>
-            </template>
-            <tr x-show="metrics.length === 0">
-              <td colspan="5" class="cell-empty">No cardinality data yet.</td>
-            </tr>
-          </tbody>
-        </table>
-      </div>
+          </template>
+          <tr x-show="metrics.length === 0">
+            <td colspan="5" class="cell-empty">No cardinality data yet.</td>
+          </tr>
+        </tbody>
+      </table>
     </div>
   </div>
 </div>
-{{end}}`
+{{end}}
+`
 
 // The card grid, shared by the All Metrics section, the Hooks section, and
 // the HTMX fragment endpoints. Ranges over a []metricCard slice. Each card's
@@ -1731,17 +1859,12 @@ const cardsSrc = `{{define "cards"}}
       <span class="badge badge-{{.BadgeTone}}">{{.Badge}}</span>
       <span class="card-name nowrap">{{.Snapshot.Name}}</span>
       <span class="move-btns edit-only">
-        {{if not .Hook}}
-        <button type="button" class="pin-add" title="pin to a section" aria-label="Pin {{.Snapshot.Name}}" onclick="pinCard(this)">+</button>
-        {{end}}
-        <button type="button" class="move-btn" title="move earlier" aria-label="Move {{.Snapshot.Name}} earlier" onclick="moveGridCard(this,-1)">&larr;</button>
-        <button type="button" class="move-btn" title="move later" aria-label="Move {{.Snapshot.Name}} later" onclick="moveGridCard(this,1)">&rarr;</button>
         <select class="card-size card-cols" title="card width: chart-grid columns" aria-label="Card width" onchange="setCardSize(this)">
-          <option value="">w</option>
+          <option value="">auto</option>
         </select>
         <span class="card-size-x" aria-hidden="true">×</span>
         <select class="card-size card-rows" title="card height: 4rem grid rows" aria-label="Card height" onchange="setCardSize(this)">
-          <option value="">h</option>
+          <option value="">auto</option>
         </select>
       </span>
     </div>
@@ -1798,13 +1921,30 @@ const cardsSrc = `{{define "cards"}}
     <div class="gauge">
       <div class="gauge-dial-box">
         <svg viewBox="0 0 100 50" class="gauge-dial" role="img" aria-label="{{.Snapshot.Name}} gauge: {{.DisplayValue}} on a scale from {{fmt .MinValue}} to {{fmt .MaxValue}}">
-          <path class="gauge-track" d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke-width="8"/>
-          <line class="gauge-needle" x1="50" y1="50" x2="50" y2="10" stroke-width="2" transform="rotate({{.NeedleDeg}} 50 50)" style="transform-origin: 50px 50px;"/>
-          <circle class="gauge-hub" cx="50" cy="50" r="3"/>
+          {{if eq .Snapshot.GaugeDir "red_to_green"}}
+          <!-- higher is better: red at the low end, green at the high end -->
+          <defs>
+            <linearGradient id="gauge-grad-red-to-green" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" stop-color="#f43f5e"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#34d399"/>
+            </linearGradient>
+          </defs>
+          {{else}}
+          <!-- default (green_to_red): utilization semantics — low values safe, high values dangerous -->
+          <defs>
+            <linearGradient id="gauge-grad-green-to-red" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" stop-color="#34d399"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#f43f5e"/>
+            </linearGradient>
+          </defs>
+          {{end}}
+          <path class="gauge-track{{if .Snapshot.GaugeDir}} gauge-track-{{.Snapshot.GaugeDir}}{{end}}" d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke-width="8"/>
+          <line class="gauge-needle" x1="50" y1="50" x2="50" y2="8" stroke-width="4" stroke-linecap="round" transform="rotate({{.NeedleDeg}} 50 50)"/>
+          <circle class="gauge-hub" cx="50" cy="50" r="4"/>
         </svg>
       </div>
+      <div class="gauge-scale-row" aria-hidden="true"><span>{{fmt .MinValue}}</span><span>{{fmt .MaxValue}}</span></div>
       <div class="gauge-value-row">
         <span class="metric-value">{{.DisplayValue}}</span>
+        <span class="gauge-scale-of">/ {{fmt .MaxValue}}</span>
         {{if .Unit}}<span class="metric-unit">{{.Unit}}</span>{{end}}
       </div>
     </div>

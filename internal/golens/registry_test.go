@@ -80,6 +80,20 @@ func TestRegistryRegisterReturnsExisting(t *testing.T) {
 	}
 }
 
+// Register's variadic options apply to the created metric; the flipped
+// direction must survive into the snapshot the UI gradients on.
+func TestRegisterGaugeOption(t *testing.T) {
+	r := newTestRegistry(t, DefaultConfig())
+	r.Register("score", GaugeType, "score gauge", nil, nil, 0, 100, WithGaugeDirection(GaugeRedToGreen))
+	s, ok := r.Snapshot("score")
+	if !ok {
+		t.Fatal("score not registered")
+	}
+	if s.GaugeDir != "red_to_green" {
+		t.Errorf("GaugeDir = %q, want red_to_green", s.GaugeDir)
+	}
+}
+
 func TestRegistryEvictionRespectsMax(t *testing.T) {
 	cfg := DefaultConfig()
 	cfg.MaxMetrics = 2

@@ -57,8 +57,10 @@ func TestDashboardRendersInterval(t *testing.T) {
 	if !strings.Contains(body, "cooldown-ring") {
 		t.Errorf("cooldown ring missing: %q", body)
 	}
-	if !strings.Contains(body, "every 5000ms") {
-		t.Errorf("poll interval missing in hx-trigger: %q", body)
+	// The poll interval now feeds the client-side JSON card poller instead of
+	// an HTMX every-N-ms trigger.
+	if !strings.Contains(body, "pollMs:") || !strings.Contains(body, "5000") {
+		t.Errorf("poll interval missing from GoLensConfig: %q", body)
 	}
 }
 

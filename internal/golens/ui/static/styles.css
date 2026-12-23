@@ -113,46 +113,55 @@ h1, h2, h3 { margin: 0; font-weight: 600; }
  * so unclamped, every hi-dpi redraw (canvas.width = css width × dpr) grows
  * the track it sits in — the chart-grid blowout. */
 @media (min-width: 768px) {
-  .grid-charts, .sec-body { grid-template-columns: repeat(12, minmax(0, 1fr)); }
-  /* :where() keeps the default cell at zero specificity, so any card-*x*
-     span class overrides it regardless of source order. */
-  :where(.grid-charts > .card, .sec-body > .pin-slot) { grid-column: span 4; height: 19.75rem; }
-  .card-2x2 { grid-column: span 2; height: 9.25rem; }
-  .card-4x2 { grid-column: span 4; height: 9.25rem; }
-  .card-6x2 { grid-column: span 6; height: 9.25rem; }
-  .card-8x2 { grid-column: span 8; height: 9.25rem; }
-  .card-10x2 { grid-column: span 10; height: 9.25rem; }
-  .card-12x2 { grid-column: span 12; height: 9.25rem; }
-  .card-2x4 { grid-column: span 2; height: 19.75rem; }
-  .card-4x4 { grid-column: span 4; height: 19.75rem; }
-  .card-6x4 { grid-column: span 6; height: 19.75rem; }
-  .card-8x4 { grid-column: span 8; height: 19.75rem; }
-  .card-10x4 { grid-column: span 10; height: 19.75rem; }
-  .card-12x4 { grid-column: span 12; height: 19.75rem; }
-  .card-2x6 { grid-column: span 2; height: 30.25rem; }
-  .card-4x6 { grid-column: span 4; height: 30.25rem; }
-  .card-6x6 { grid-column: span 6; height: 30.25rem; }
-  .card-8x6 { grid-column: span 8; height: 30.25rem; }
-  .card-10x6 { grid-column: span 10; height: 30.25rem; }
-  .card-12x6 { grid-column: span 12; height: 30.25rem; }
-  .card-2x8 { grid-column: span 2; height: 40.75rem; }
-  .card-4x8 { grid-column: span 4; height: 40.75rem; }
-  .card-6x8 { grid-column: span 6; height: 40.75rem; }
-  .card-8x8 { grid-column: span 8; height: 40.75rem; }
-  .card-10x8 { grid-column: span 10; height: 40.75rem; }
-  .card-12x8 { grid-column: span 12; height: 40.75rem; }
-  .card-2x10 { grid-column: span 2; height: 51.25rem; }
-  .card-4x10 { grid-column: span 4; height: 51.25rem; }
-  .card-6x10 { grid-column: span 6; height: 51.25rem; }
-  .card-8x10 { grid-column: span 8; height: 51.25rem; }
-  .card-10x10 { grid-column: span 10; height: 51.25rem; }
-  .card-12x10 { grid-column: span 12; height: 51.25rem; }
-  .card-2x12 { grid-column: span 2; height: 61.75rem; }
-  .card-4x12 { grid-column: span 4; height: 61.75rem; }
-  .card-6x12 { grid-column: span 6; height: 61.75rem; }
-  .card-8x12 { grid-column: span 8; height: 61.75rem; }
-  .card-10x12 { grid-column: span 10; height: 61.75rem; }
-  .card-12x12 { grid-column: span 12; height: 61.75rem; }
+  .grid-charts { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+  /* One size vocabulary, multiplied: width = --w columns of the 12-column
+     grid (each track is 100%/12), height = --h rows of 5.25rem minus the
+     1.25rem band gap (calc). A size class only names the pair — the formulas
+     live here, once. :where() keeps the default cell at zero specificity so
+     any size class overrides it regardless of source order. */
+  :where(.grid-charts > .card, .sec-body > .pin-slot, .sec-body > .sec-block) {
+    grid-column: span var(--w, 4);
+  }
+  :where(.grid-charts > .card, .sec-body > .pin-slot, .sec-body > .sec-block.unit,
+         .sec-body > .sec-block[class*="card-"]) {
+    height: calc(var(--h, 4) * 5.25rem - 1.25rem);
+  }
+  .card-2x2  { --w: 2;  --h: 2;  }
+  .card-4x2  { --w: 4;  --h: 2;  }
+  .card-6x2  { --w: 6;  --h: 2;  }
+  .card-8x2  { --w: 8;  --h: 2;  }
+  .card-10x2 { --w: 10; --h: 2;  }
+  .card-12x2 { --w: 12; --h: 2;  }
+  .card-2x4  { --w: 2;  --h: 4;  }
+  .card-4x4  { --w: 4;  --h: 4;  }
+  .card-6x4  { --w: 6;  --h: 4;  }
+  .card-8x4  { --w: 8;  --h: 4;  }
+  .card-10x4 { --w: 10; --h: 4;  }
+  .card-12x4 { --w: 12; --h: 4;  }
+  .card-2x6  { --w: 2;  --h: 6;  }
+  .card-4x6  { --w: 4;  --h: 6;  }
+  .card-6x6  { --w: 6;  --h: 6;  }
+  .card-8x6  { --w: 8;  --h: 6;  }
+  .card-10x6 { --w: 10; --h: 6;  }
+  .card-12x6 { --w: 12; --h: 6;  }
+  .card-2x8  { --w: 2;  --h: 8;  }
+  .card-4x8  { --w: 4;  --h: 8;  }
+  .card-6x8  { --w: 6;  --h: 8;  }
+  .card-8x8  { --w: 8;  --h: 8;  }
+  .card-10x8 { --w: 10; --h: 8;  }
+  .card-12x8 { --w: 12; --h: 8;  }
+  .card-2x10  { --w: 2;  --h: 10; }
+  .card-4x10  { --w: 4;  --h: 10; }
+  .card-6x10  { --w: 6;  --h: 10; }
+  .card-8x10  { --w: 8;  --h: 10; }
+  .card-10x10 { --w: 10; --h: 10; }
+  .card-12x10 { --w: 12; --h: 10; }
+  .card-2x12  { --w: 2;  --h: 12; }
+  .card-4x12  { --w: 4;  --h: 12; }
+  .card-6x12  { --w: 6;  --h: 12; }
+  .card-8x12  { --w: 8;  --h: 12; }
+  .card-10x12 { --w: 10; --h: 12; }
+  .card-12x12 { --w: 12; --h: 12; }
   /* A taller row span renders a taller chart: the card's last child absorbs
      the free height and the canvas fills it. Non-canvas bodies sink to the
      bottom edge — the stretched-row rhythm they had under equal-height rows. */
@@ -368,6 +377,14 @@ select.input { font-family: var(--font-mono); }
   backdrop-filter: blur(8px);
 }
 .topbar-inner { padding-top: 1rem; padding-bottom: 1rem; }
+/* One shared control height in the header: every button, input, and dropdown
+   in the topbar renders 2.25rem tall (the .btn-icon size) so the row lines
+   up. Global border-box sizing means height includes padding and border, and
+   the .topbar scoping (0,2,0+) beats the .btn/.search/.input.tf-* padding
+   rules without touching section-header selects. */
+.topbar .btn, .topbar .search, .topbar .input.tf-select, .topbar .input.tf-start {
+  height: 2.25rem;
+}
 .brand { display: flex; align-items: center; gap: 0.5rem; }
 .brand-dot {
   display: inline-block;
@@ -422,7 +439,7 @@ select.input { font-family: var(--font-mono); }
 /* Card-header reorder buttons: move earlier/later (keyboard- and
    touch-reachable) and pin-to-My-Charts. */
 .move-btns { display: flex; gap: 0.25rem; flex-shrink: 0; }
-.move-btn, .pin-add {
+.move-btn {
   width: 1.25rem;
   height: 1.25rem;
   padding: 0;
@@ -438,8 +455,7 @@ select.input { font-family: var(--font-mono); }
   cursor: pointer;
   transition: background-color 0.15s ease, color 0.15s ease;
 }
-.move-btn:hover, .pin-add:hover { background: var(--raised); color: var(--text-body); }
-.pin-add { color: var(--text-muted); }
+.move-btn:hover { background: var(--raised); color: var(--text-body); }
 
 .card-head { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; margin-bottom: 0.5rem; }
 .card-head .meta { min-width: 0; }
@@ -589,9 +605,18 @@ select.input { font-family: var(--font-mono); }
 .gauge-dial-box { position: relative; width: 10rem; height: 5rem; margin: 0 auto; overflow: hidden; }
 .gauge-dial { position: absolute; inset: 0; width: 100%; height: 100%; }
 .gauge-track { stroke: var(--raised); }
+/* Arc gradient per GaugeDirection; url refs resolve to the like-id defs the
+   card's own SVG ships (identical defs per id, so duplicates are harmless). */
+.gauge-track-green_to_red { stroke: url(#gauge-grad-green-to-red); }
+.gauge-track-red_to_green { stroke: url(#gauge-grad-red-to-green); }
 .gauge-needle { stroke: var(--text); }
 .gauge-hub { fill: var(--text); }
-.gauge-value-row { display: flex; align-items: baseline; justify-content: center; margin-top: 0.5rem; }
+.gauge-value-row { display: flex; align-items: baseline; justify-content: center; gap: 0.375rem; margin-top: 0.5rem; }
+/* Scale context: the dial's min/max printed under the arc ends, and the
+   value row's "/ max" — so "8" reads as "8 out of 50" instead of a bare
+   number with an unanchored needle. */
+.gauge-scale-row { display: flex; justify-content: space-between; width: 10rem; margin: 0.125rem auto 0; font-family: var(--font-mono); font-size: 0.625rem; color: var(--text-faint); }
+.gauge-scale-of { font-family: var(--font-mono); font-size: 0.875rem; color: var(--text-faint); }
 
 /* --- tables ----------------------------------------------------------------- */
 
@@ -701,7 +726,22 @@ html.light .cell-danger { color: #b45309; }
 }
 .sec-head:hover .sec-name { color: var(--text-soft); }
 .sec-chev { width: 0.875rem; height: 0.875rem; flex-shrink: 0; color: var(--text-faint); transition: transform 0.2s ease; }
-/* Chevron points up while expanded (direction of the collapse action), down
+/* Edit-mode section delete (the × left of the collapse chevron). */
+.sec-del {
+  flex-shrink: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: none;
+  background: none;
+  border-radius: 0.25rem;
+  color: var(--text-faint);
+  font-size: 0.875rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.sec-del:hover { color: #fb7185; background: var(--raised-hover); }/* Chevron points up while expanded (direction of the collapse action), down
    once collapsed. */
 .sec-head.sec-collapsed .sec-chev { transform: rotate(180deg); }
 
@@ -709,12 +749,27 @@ html.light .cell-danger { color: #b45309; }
 .sec-rename { margin-top: 0.375rem; }
 .sec-rename .input { width: auto; min-width: 16rem; max-width: 24rem; padding: 0.25rem 0.5rem; font-size: 0.75rem; }
 
-/* Band body: fixed blocks and nested bands span the full width, pinned
- * panel slots flow in the 12-column chart grid (card-<cols>x<rows> spans,
- * shared with .grid-charts). Below 768px everything stacks one column. */
+/* Band body: fixed blocks span the full width; chart units (.unit) and
+ * pinned panel slots flow in the 12-column chart grid (card-<cols>x<rows>
+ * spans, shared with .grid-charts). Below 768px everything stacks one
+ * column. */
 .sec-body { display: grid; gap: 1.25rem; grid-template-columns: minmax(0, 1fr); }
+/* The 12-column band grid lives HERE, after the base rule — media queries
+   add no specificity, so this pair's source order is the cascade. The top
+   utility block's grid-charts rule does not carry .sec-body for exactly
+   this reason: a later same-specificity rule would silently flatten every
+   band back to one content-sized track (the blowout that made all width
+   spans render as 3/4-1/4 mush). */
+@media (min-width: 768px) {
+  .sec-body { grid-template-columns: repeat(12, minmax(0, 1fr)); }
+}
 .sec-block { position: relative; min-width: 0; }
-.sec-body > .sec-block { grid-column: 1 / -1; }
+/* Full-width default at zero specificity, so the card-*x* span classes a
+ * block or unit carries override it (this specificity bug is why block
+ * width resizing used to have no visible effect). */
+:where(.sec-body > .sec-block:not(.unit):not([class*="card-"])) { grid-column: 1 / -1; }
+/* The unit's card fills its grid cell (the cell carries the span + height). */
+.sec-body > .sec-block.unit > .card { display: flex; flex-direction: column; height: 100%; }
 
 /* Nested bands: a section inside a section indents by cascade alone — no
    per-depth classes or constants — so nesting at any depth renders without
@@ -753,8 +808,13 @@ body.edit-mode .dash-section > .sec-head:active { cursor: grabbing; }
   border-radius: 0.375rem;
 }
 
-/* Per-panel size preset (edit mode only): paired width×height selects. */
-.pin-size {
+/* Paired width×height size selects (edit mode only): compact — about half
+   the natural width — since they show at most two digits, and the numbers
+   sit centered in both the closed control and the option list. */
+.pin-size,
+.block-size,
+.card-size {
+  width: 2.25rem;
   height: 1.5rem;
   font-family: var(--font-mono);
   font-size: 0.625rem;
@@ -764,6 +824,13 @@ body.edit-mode .dash-section > .sec-head:active { cursor: grabbing; }
   background: var(--surface);
   color: var(--text-muted);
   cursor: pointer;
+  text-align: center;
+  text-align-last: center;
+}
+.pin-size option,
+.block-size option,
+.card-size option {
+  text-align: center;
 }
 .pin-size-x { align-self: center; font-family: var(--font-mono); font-size: 0.625rem; color: var(--text-muted); }
 #edit-toggle[aria-pressed="true"] { border-color: rgba(52, 211, 153, 0.4); color: #34d399; }
@@ -823,6 +890,8 @@ body.edit-mode .dash-section > .sec-head:active { cursor: grabbing; }
 .form-cols { display: flex; gap: 0.75rem; margin-bottom: 0.75rem; }
 .form-cols .field { flex: 1 1 0%; }
 .form-cols .field-narrow { flex: 0 0 8rem; }
+/* The modal's metric search gets its own breathing room before the fields. */
+.modal-search { margin-bottom: 1rem; }
 .form-sep { border: none; border-top: 1px solid var(--border); margin: 1rem 0; }
 .form-note { font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-faint); margin-bottom: 0.75rem; }
 .tpl-vars {
@@ -852,7 +921,7 @@ details.tpl-help summary:hover { color: var(--text-muted); }
 /* Pin-slot actions sit top-right; each pinned clone's own card buttons are
    inert (the clone has no data-metric), so only these show. */
 .pin-actions { position: absolute; top: 0.5rem; right: 0.5rem; z-index: 10; display: flex; gap: 0.25rem; }
-.pin-slot .move-btns, .pin-slot .pin-add { display: none !important; }
+.pin-slot .move-btns { display: none !important; }
 .pin-remove, .pin-btn {
   width: 1.5rem;
   height: 1.5rem;

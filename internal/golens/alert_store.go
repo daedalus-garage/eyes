@@ -164,7 +164,7 @@ func (s *sqliteAlertStore) Close() error { return nil } // DB closed by main sto
 // ---------------------------------------------------------------------------
 
 type memoryAlertStore struct {
-	mu   sync.Mutex
+	mu    sync.Mutex
 	rules map[string]AlertRule
 	log   []AlertLogEntry
 	seq   int64

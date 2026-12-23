@@ -60,7 +60,7 @@ func TestEmbedSectionRendersItsSubtree(t *testing.T) {
 	if !strings.Contains(body, `data-section="nested"`) {
 		t.Error("embedded section missing its nested child band")
 	}
-	if !strings.Contains(body, `data-block="internals"`) {
+	if !strings.Contains(body, `data-block="int-table"`) {
 		t.Error("embedded section missing its root block")
 	}
 	if !strings.Contains(body, `data-block="all-metrics"`) {
@@ -143,6 +143,8 @@ func TestEmbedUnknownPanel404(t *testing.T) {
 
 func TestEmbedBlockRendersOneItemBand(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
+	// One histogram metric so the legacy composite expands into its unit.
+	r.Register("job_duration_seconds", HistogramType, "job duration", nil, DefaultHistogramBounds, 0, 0)
 	rec := startAndServeEmbed(t, r, "block", BlockHistogram)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("embed block status = %d, body %s", rec.Code, rec.Body.String())
@@ -155,10 +157,10 @@ func TestEmbedBlockRendersOneItemBand(t *testing.T) {
 	if !strings.Contains(body, `data-name="Histogram Time-Series"`) {
 		t.Error("embed block missing its display name")
 	}
-	if !strings.Contains(body, `data-block="histogram"`) {
-		t.Error("embed block missing its block")
+	if !strings.Contains(body, `data-block="hist:job_duration_seconds"`) {
+		t.Error("embed block missing its expanded chart unit")
 	}
-	// A synthesized band carries just one item.
+	// A synthesized band carries just the composite's units.
 	if strings.Contains(body, `data-block="internals"`) || strings.Contains(body, `data-block="all-metrics"`) {
 		t.Error("embed block rendered more than its single item")
 	}
@@ -348,15 +350,19 @@ func TestEmbedWrapsBasicAuth(t *testing.T) {
 	if rec2.Code != http.StatusOK {
 		t.Errorf("embed with auth status = %d, want 200, body %s", rec2.Code, rec2.Body.String())
 	}
-	if !strings.Contains(rec2.Body.String(), `data-block="internals"`) {
+	if !strings.Contains(rec2.Body.String(), `data-block="int-table"`) {
 		t.Error("authenticated embed missing its block band")
 	}
 }
 
 func TestEmbedSectionHonorsBlockSize(t *testing.T) {
 	r := newConfigRegistry(t, DefaultConfig())
+	r.Register("job_duration_seconds", HistogramType, "job duration", nil, DefaultHistogramBounds, 0, 0)
 	r.PresetDashboardSections(
-		DashboardSection{ID: "main", Items: []DashboardSectionItem{{ID: BlockHistogram, Size: "12x8"}}},
+		DashboardSection{ID: "main", Items: []DashboardSectionItem{
+			{ID: BlockAllMetrics, Size: "12x8"},
+			{ID: "hist:job_duration_seconds", Size: "6x4"},
+		}},
 	)
 	rec := startAndServeEmbed(t, r, "section", "main")
 	if rec.Code != http.StatusOK {
@@ -364,10 +370,61 @@ func TestEmbedSectionHonorsBlockSize(t *testing.T) {
 	}
 	body := rec.Body.String()
 
-	if !strings.Contains(body, `data-block="histogram"`) {
+	if !strings.Contains(body, `data-block="all-metrics"`) {
 		t.Error("embed section missing its block")
 	}
 	if !strings.Contains(body, `card-12x8`) {
 		t.Error("per-item block size not applied to the embedded block")
+	}
+	// A chart unit's per-item size applies to the unit node.
+	if !strings.Contains(body, `data-block="hist:job_duration_seconds"`) {
+		t.Error("embed section missing its chart unit")
+	}
+	if !strings.Contains(body, "card-6x4") {
+		t.Error("per-item size not applied to the embedded chart unit")
+	}
+}
+
+// Chart-unit ids are embeddable blocks: a fixed-set unit renders as its own
+// band with the unit's display name; an unknown unit id 404s like an unknown
+// block.
+func TestEmbedBlockRendersUnitIDs(t *testing.T) {
+	cfg := DefaultConfig()
+	cfg.RuntimeMetrics.Enabled = true // runtime units need their data source
+	r := newConfigRegistry(t, cfg)
+	rec := startAndServeEmbed(t, r, "block", UnitRTCPU)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("embed rt-cpu status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	body := rec.Body.String()
+	if !strings.Contains(body, `data-name="CPU Usage"`) {
+		t.Error("unit embed missing its display name")
+	}
+	if !strings.Contains(body, `data-block="rt-cpu"`) {
+		t.Error("unit embed missing its unit node")
+	}
+	if rec := startAndServeEmbed(t, r, "block", "int-table"); rec.Code != http.StatusOK {
+		t.Errorf("embed int-table status = %d", rec.Code)
+	}
+	if rec := startAndServeEmbed(t, r, "block", "int:nope"); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown unit embed status = %d, want 404", rec.Code)
+	}
+}
+
+// blockDisplayName labels every chart-unit family: fixed units map to their
+// titles, histogram units to the metric name, endpoint units to their
+// method + path.
+func TestBlockDisplayNameUnits(t *testing.T) {
+	if got := blockDisplayName(UnitRTMemory); got != "Memory Overview" {
+		t.Errorf("rt-memory name = %q", got)
+	}
+	if got := blockDisplayName(UnitHistPrefix + "job_duration_seconds"); got != "job_duration_seconds" {
+		t.Errorf("hist unit name = %q", got)
+	}
+	if got := blockDisplayName("ep:GET /api/x"); got != "GET /api/x" {
+		t.Errorf("ep unit name = %q", got)
+	}
+	if got := blockDisplayName("no-such-thing"); got != "no-such-thing" {
+		t.Errorf("unknown id name = %q", got)
 	}
 }

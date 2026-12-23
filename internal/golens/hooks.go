@@ -27,9 +27,10 @@ type HookBuilder struct {
 	desc     string
 	labels   []string
 	extract  ExtractFunc
-	bounds   []float64 // histogram bounds
-	gaugeMax float64   // gauge maximum value (0 = auto)
-	gaugeMin float64   // gauge minimum value (default 0)
+	bounds   []float64      // histogram bounds
+	gaugeMax float64        // gauge maximum value (0 = auto)
+	gaugeMin float64        // gauge minimum value (default 0)
+	gaugeDir GaugeDirection // gauge arc gradient order (default GaugeGreenToRed)
 }
 
 // ExtractFunc returns the value to record and any labels for a given request.
@@ -80,11 +81,19 @@ func (h *HookBuilder) Min(min float64) *HookBuilder {
 	return h
 }
 
+// Direction sets the gauge arc's gradient order: GaugeRedToGreen when higher
+// values are better (scores, success rates). The default GaugeGreenToRed
+// suits utilization metrics (CPU, memory, queue depth).
+func (h *HookBuilder) Direction(d GaugeDirection) *HookBuilder {
+	h.gaugeDir = d
+	return h
+}
+
 // Extract attaches the value extraction function and finalizes registration,
 // returning an http.Handler middleware that records the metric when applied.
 func (h *HookBuilder) Extract(fn ExtractFunc) func(http.Handler) http.Handler {
 	h.extract = fn
-	h.registry.Register(h.name, h.mtype, h.desc, h.labels, h.bounds, h.gaugeMin, h.gaugeMax)
+	h.registry.Register(h.name, h.mtype, h.desc, h.labels, h.bounds, h.gaugeMin, h.gaugeMax, WithGaugeDirection(h.gaugeDir))
 	name := h.name
 	registry := h.registry
 	return func(next http.Handler) http.Handler {

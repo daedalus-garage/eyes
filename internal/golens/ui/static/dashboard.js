@@ -277,18 +277,19 @@ function normalizeSections(d) {
   });
 }
 
-// sanitizeLegacyPanels drops panels whose id is a reserved block id. Pre-
-// section documents could legally pin a metric named e.g. "hooks", but the
-// current PUT validator rejects such panel ids, so keeping them would brick
-// persistence (every layout PUT 400s and retries forever). Section items with
-// the same id need no cleanup: they resolve to the well-known block, not to
-// the dropped panel, on both the server and in renderPinned.
+// sanitizeLegacyPanels drops panels whose id is a reserved block or
+// chart-unit id. Pre-section documents could legally pin a metric named e.g.
+// "hooks", but the current PUT validator rejects such panel ids, so keeping
+// them would brick persistence (every layout PUT 400s and retries forever).
+// Section items with the same id need no cleanup: they resolve to the
+// well-known block or unit, not to the dropped panel, on both the server and
+// in renderPinned.
 function sanitizeLegacyPanels(d) {
-  var bad = d.panels.filter(function (p) { return RESERVED_BLOCK_IDS.indexOf(p.id) >= 0; });
+  var bad = d.panels.filter(function (p) { return RESERVED_BLOCK_IDS.indexOf(p.id) >= 0 || unitKindOf(p.id) !== ''; });
   if (!bad.length) return;
-  d.panels = d.panels.filter(function (p) { return RESERVED_BLOCK_IDS.indexOf(p.id) < 0; });
+  d.panels = d.panels.filter(function (p) { return RESERVED_BLOCK_IDS.indexOf(p.id) < 0 && unitKindOf(p.id) === ''; });
   showToast('dropped pinned chart ' + bad.map(function (p) { return '"' + p.metric + '"'; }).join(', ') +
-    ': reserved section block ids cannot be pinned', 'error');
+    ': reserved section ids cannot be pinned', 'error');
 }
 
 function loadDash() {
@@ -315,9 +316,8 @@ function loadDash() {
 }
 
 // The add-chart modal's current chart-type/size selection, applied to the
-// panel being added (empty = server defaults). Size is a paired width×height
-// pick: both axes set combine into the canonical "WxH" span, either left
-// unset stays the default span.
+// panel being added (a "default" axis left unset keeps the chart's per-kind
+// default span; both axes set join into the canonical "WxH" span).
 function addChartSelection() {
   var t = '', s = '';
   var ts = document.getElementById('add-chart-type');
@@ -330,20 +330,23 @@ function addChartSelection() {
 
 document.addEventListener('alpine:init', function () {
   Alpine.store('ui', {
-    // `add` is the add-chart modal's open flag; `pin` adds a panel. Separate
-    // names on purpose: one object key cannot be both, and the old single-key
+    // `add` is the add-chart modal's open flag; `pin` adds a panel, placed
+    // into the section the modal names: newSection (a fresh band name,
+    // created at the bottom of the page) wins, else section (an existing
+    // band id), else placePanel's default-band bottom. Separate names on
+    // purpose: one object key cannot be both, and the old single-key
     // version left the modal open on load and made addChart() throw.
     add: false,
     name: '',
     charts: dashCfg.panels.map(function (p) { return p.metric; }),
     has: function (n) { return this.charts.indexOf(n) >= 0; },
-    pin: function (n) {
+    pin: function (n, section, newSection) {
       if (!n) return;
       // A panel's id is its metric name, and a metric sharing a reserved
-      // block id would make every layout PUT fail validation — reject the
-      // pin instead of bricking persistence.
-      if (RESERVED_BLOCK_IDS.indexOf(n) >= 0 && !this.has(n)) {
-        showToast('metric "' + n + '" is a reserved section block id and cannot be pinned', 'error');
+      // block or chart-unit id would make every layout PUT fail validation
+      // — reject the pin instead of bricking persistence.
+      if ((RESERVED_BLOCK_IDS.indexOf(n) >= 0 || unitKindOf(n) !== '') && !this.has(n)) {
+        showToast('metric "' + n + '" is a reserved section id and cannot be pinned', 'error');
         return;
       }
       if (!this.has(n)) {
@@ -354,10 +357,32 @@ document.addEventListener('alpine:init', function () {
           var p = dashCfg.panels[i];
           if (p.metric === n) {
             // Explicit reset: re-adding a metric takes the current modal
-            // selection, dropping any config from a previous pin.
+            // selection, dropping any config from a previous pin — chart
+            // type and the metric's size (one size per metric, so the All
+            // Metrics card follows too).
             p.chart_type = sel.chartType || undefined;
             p.size = sel.size || undefined;
-            placePanel(p.id);
+            setMetricSize(n, sel.size);
+            // The modal's section choice names the band; unknown ids (a
+            // section deleted while the modal sat open) fall back to the
+            // default-band bottom. A new-section name creates a fresh band
+            // at the bottom of the page for this chart alone.
+            var sec = null;
+            if (section) {
+              (dashCfg.sections || []).forEach(function (s) {
+                if (s.id === section) sec = s;
+              });
+            }
+            if (newSection) {
+              var id = 'sec-' + Date.now();
+              dashCfg.sections.push({ id: id, name: newSection, items: [p.id] });
+              ensureSectionDom(id, newSection);
+            } else if (sec) {
+              if (!sec.items) sec.items = [];
+              sec.items.push(p.id);
+            } else {
+              placePanel(p.id);
+            }
           }
         }
         persistDash();
@@ -462,10 +487,103 @@ var mo = new MutationObserver(function () {
     var ui = Alpine.store('ui');
     ui.name = '';        // clear any previous search/selection
     ui.add = true;       // open
+    resetNewSection();
+    populateSectionOptions();
     delete document.body.dataset.add;
   }
 });
 mo.observe(document.body, { attributes: true, attributeFilter: ['data-add'] });
+
+// populateSectionOptions fills the add-chart modal's section dropdown with
+// the dashboard's current sections (named bands label with their name).
+// Leaving it unselected adds the chart at the bottom of the default band
+// (placePanel's own choice) — no section forced.
+function populateSectionOptions() {
+  var sel = document.getElementById('add-chart-section');
+  if (!sel) return;
+  var opts = ['<option value="">—</option>'];
+  (dashCfg.sections || []).forEach(function (s) {
+    opts.push('<option value="' + attrEsc(s.id) + '">' + attrEsc(s.name || s.id) + '</option>');
+  });
+  sel.innerHTML = opts.join('');
+}
+
+// --- new-section control ---------------------------------------------------------
+// The "new section" button swaps to a focused text input; a committed name
+// routes the chart being added into a fresh band created at the bottom of
+// the page. Blurring an empty input returns the button.
+
+var newSectionName = null;
+
+function startNewSection() {
+  var btn = document.getElementById('new-section-btn');
+  var input = document.getElementById('new-section-input');
+  if (!btn || !input) return;
+  btn.style.display = 'none';
+  input.style.display = '';
+  input.focus();
+}
+
+// commitNewSection runs on Enter and on blur: a name commits (the dropdown
+// steps aside — the new band wins), an empty input returns the button.
+function commitNewSection(refocus) {
+  var btn = document.getElementById('new-section-btn');
+  var input = document.getElementById('new-section-input');
+  if (!btn || !input) return;
+  var name = input.value.trim();
+  var secSel = document.getElementById('add-chart-section');
+  if (!name) {
+    newSectionName = null;
+    input.style.display = 'none';
+    btn.style.display = '';
+    if (secSel) secSel.disabled = false;
+    return;
+  }
+  newSectionName = name;
+  if (secSel) { secSel.value = ''; secSel.disabled = true; }
+  if (refocus) input.focus();
+}
+
+function resetNewSection() {
+  newSectionName = null;
+  var btn = document.getElementById('new-section-btn');
+  var input = document.getElementById('new-section-input');
+  if (btn) btn.style.display = '';
+  if (input) { input.value = ''; input.style.display = 'none'; }
+  var secSel = document.getElementById('add-chart-section');
+  if (secSel) { secSel.value = ''; secSel.disabled = false; }
+}
+
+// ensureSectionDom builds the band markup for a client-created section (the
+// server renders bands, but a band born in the modal has no markup yet) and
+// appends it at the bottom of the page. Timeframe choices are cloned from
+// an existing band so every band offers the same windows.
+function ensureSectionDom(id, name) {
+  if (document.querySelector('[data-section="' + cssEsc(id) + '"]')) return;
+  var tf = document.querySelector('.sec-tf');
+  var tfHtml = tf ? tf.innerHTML : '';
+  var sec = document.createElement('section');
+  sec.className = 'dash-section';
+  sec.setAttribute('data-section', id);
+  sec.setAttribute('data-name', name);
+  sec.innerHTML =
+    '<div class="sec-head" role="button" tabindex="0" aria-label="Toggle section">' +
+    '<span class="sec-rule sec-rule-lead"></span>' +
+    '<span class="sec-name"></span>' +
+    '<select class="sec-tf" title="Section timeframe" aria-label="Timeframe" onchange="setSectionTimeframe(this)">' + tfHtml + '</select>' +
+    '<span class="sec-rule"></span>' +
+    '<button type="button" class="sec-del edit-only" title="Delete section (and its items)" aria-label="Delete section" onclick="deleteSection(event, this)">&#215;</button>' +
+    '<svg class="sec-chev" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>' +
+    '</div>' +
+    '<div class="sec-rename edit-only"><input type="text" class="input sec-rename-input" placeholder="section name (optional)" maxlength="200" aria-label="Section name" onchange="renameSection(this)"></div>' +
+    '<div class="sec-body"></div>';
+  sec.querySelector('.sec-name').textContent = name;
+  var rename = sec.querySelector('.sec-rename-input');
+  if (rename) rename.value = name;
+  var main = document.querySelector('main');
+  if (main) main.appendChild(sec);
+  refreshSections();
+}
 
 // open alert modal from the header button
 var moAlert = new MutationObserver(function () {
@@ -479,71 +597,40 @@ moAlert.observe(document.body, { attributes: true, attributeFilter: ['data-alert
 // Add the searched/selected metric as a pinned chart (no navigation). A
 // partial or unknown name can never pin: an exact match with the rendered
 // list is required, otherwise Enter falls back to the first filtered match.
+// The modal's section dropdown names the band the chart lands in; unselected
+// appends it at the bottom of the default band.
 function addChart() {
   var st = Alpine.store('ui');
   var q = (st.name || '').toLowerCase();
   var list = metricNames().filter(function (n) { return n.toLowerCase().indexOf(q) >= 0; });
   var n = list.indexOf(st.name) >= 0 ? st.name : list[0];
   st.add = false;
-  if (n) st.pin(n);
+  var section = '';
+  var secSel = document.getElementById('add-chart-section');
+  if (secSel && !secSel.disabled) section = secSel.value || '';
+  var newSection = newSectionName || '';
+  if (n) st.pin(n, section, newSection);
+  // Consume the new-section state: the band exists now, the control returns
+  // to its button for the next open.
+  newSectionName = null;
+  var nsInput = document.getElementById('new-section-input');
+  var nsBtn = document.getElementById('new-section-btn');
+  if (nsInput) { nsInput.value = ''; nsInput.style.display = 'none'; }
+  if (nsBtn) nsBtn.style.display = '';
+  if (secSel) secSel.disabled = false;
   st.name = '';
 }
 
 function saveOrder(o) { dashCfg.order.all_metrics = o; persistDash(); }
 
-// --- shared reorder path -------------------------------------------------------
-// Every reorderable surface (All Metrics, Hooks, My Charts, Endpoint Latency,
-// Runtime Health) moves through moveCard, so drag and the move buttons share
-// one code path.
+// Reordering is drag-only in edit mode: the All Metrics / Hooks grids drag
+// inside their band (persisting the metric order), blocks, chart units, and
+// pinned slots drag across bands (persisting the section layout). No move
+// buttons — the arrow pairs crossed band boundaries in ways that read as
+// broken and duplicated the drag gesture.
 
-// moveCard moves items[from] to items[to]'s position and persists. Works on
-// both live DOM node lists (moves the node after/before the target, the same
-// placement the drag handlers use) and plain arrays (splices), then calls
-// persist. Returns true when a move happened.
-function moveCard(items, from, to, persist) {
-  if (from === to || from < 0 || to < 0 || from >= items.length || to >= items.length) return false;
-  var item = items[from], target = items[to];
-  if (typeof target.after === 'function') {
-    if (from < to) target.after(item); else target.before(item);
-  } else {
-    items.splice(to, 0, items.splice(from, 1)[0]);
-  }
-  persist();
-  return true;
-}
-
-// neighborIndex returns the index of the nearest visible card in direction
-// dir (-1 | 1) from cards[i], or -1 at the visible edge. Search-filtered
-// cards are skipped so a move is always visible in the grid.
-function neighborIndex(cards, i, dir) {
-  for (var j = i + dir; j >= 0 && j < cards.length; j += dir) {
-    if (cards[j].style.display !== 'none') return j;
-  }
-  return -1;
-}
-
-// moveGridCard is the move-button entry point for the server-rendered metric
-// grids. #charts (All Metrics) and #hooks share the cards template, so the
-// handler dispatches the persist call on which grid the card sits in.
-function moveGridCard(btn, dir) {
-  var card = btn.closest('[data-metric]');
-  if (!card) return;
-  var hooksGrid = card.closest('#hooks');
-  var grid = hooksGrid || card.closest('#charts');
-  if (!grid) return;
-  var cards = Array.from(grid.querySelectorAll('[data-metric]'));
-  var from = cards.indexOf(card);
-  moveCard(cards, from, neighborIndex(cards, from, dir), function () {
-    var names = Array.from(grid.querySelectorAll('[data-metric]')).map(function (el) { return el.dataset.metric; });
-    if (hooksGrid) saveHookOrder(names); else saveOrder(names);
-  });
-}
-
-// pinCard pins a card's metric to My Charts (the + button on each card).
-function pinCard(btn) {
-  var card = btn.closest('[data-metric]');
-  if (card) Alpine.store('ui').pin(card.dataset.metric);
-}
+// Pinning happens through the add-chart modal (Alpine.store('ui').pin);
+// cards carry no per-card pin button.
 
 function metricNames() {
   return Array.from(document.querySelectorAll('#charts [data-metric]')).map(function (el) { return el.dataset.metric; });
@@ -558,13 +645,25 @@ function cssEsc(s) { return (window.CSS && CSS.escape) ? CSS.escape(s) : s.repla
 // so it survives reloads) gates every drag/move/pin/rename/size affordance.
 // Collapse state per section id lives in localStorage only, never in the doc.
 
-// RESERVED_BLOCK_IDS mirrors the server's well-known block ids (see
-// validateDashboardSections); pin() refuses metrics with these names.
-var RESERVED_BLOCK_IDS = ['runtime-health', 'histogram', 'hooks', 'all-metrics', 'endpoint-latency', 'internals'];
+// RESERVED_BLOCK_IDS mirrors the server's reserved item ids (well-known
+// blocks and chart units — see validateDashboardSections); pin() refuses
+// metrics with these names.
+var RESERVED_BLOCK_IDS = ['runtime-health', 'histogram', 'hooks', 'all-metrics', 'endpoint-latency', 'internals', 'rt-memory', 'rt-cpu', 'rt-goroutines', 'int-series', 'int-dropped', 'int-cap', 'int-table'];
+
+// unitKindOf classifies a chart-unit id the way the server does: a runtime
+// or internals unit id, "hist" for a histogram-metric unit, "ep" for an
+// endpoint unit, "" for everything else (blocks, panel ids).
+function unitKindOf(id) {
+  if (id === 'rt-memory' || id === 'rt-cpu' || id === 'rt-goroutines') return id;
+  if (id === 'int-series' || id === 'int-dropped' || id === 'int-cap' || id === 'int-table') return id;
+  if (/^hist:.+/.test(id)) return 'hist';
+  if (/^ep:.+/.test(id)) return 'ep';
+  return '';
+}
 
 // PANEL_COLS/PANEL_ROWS are the two axes of the stepped width×height
 // chart-grid vocabulary (width of 12 columns, height in 4rem row units) —
-// the same set the server's size validation and the add-chart modal's paired
+// the same set the server's size validation and the add-chart modal's single
 // dropdowns accept. A size renders as the card-<cols>x<rows> span class;
 // anything else (legacy sm/md/lg, unknown) falls back to the default 4×4
 // cell.
@@ -649,15 +748,13 @@ function makeSlot(p) {
   var label = attrEsc(p.metric);
   slot.innerHTML =
     '<div class="pin-actions edit-only">' +
-    '<button type="button" class="pin-btn" title="move earlier" aria-label="Move ' + label + ' earlier" onclick="moveSectionItem(this,-1)">&larr;</button>' +
-    '<button type="button" class="pin-btn" title="move later" aria-label="Move ' + label + ' later" onclick="moveSectionItem(this,1)">&rarr;</button>' +
     '<select class="pin-size pin-cols" title="panel width: chart-grid columns" aria-label="Panel width" onchange="setPanelSize(this)">' +
-    '<option value="">w</option>' +
+    '<option value="">auto</option>' +
     PANEL_COLS.map(function (c) { return '<option value="' + c + '">' + c + '</option>'; }).join('') +
     '</select>' +
     '<span class="pin-size-x" aria-hidden="true">×</span>' +
     '<select class="pin-size pin-rows" title="panel height: 4rem grid rows" aria-label="Panel height" onchange="setPanelSize(this)">' +
-    '<option value="">h</option>' +
+    '<option value="">auto</option>' +
     PANEL_ROWS.map(function (r) { return '<option value="' + r + '">' + r + '</option>'; }).join('') +
     '</select>' +
     '<button type="button" class="pin-remove" title="remove" aria-label="Remove ' + label + '" onclick="unpinSlot(this)">&times;</button>' +
@@ -675,7 +772,7 @@ function makeSlot(p) {
 
 // itemKey is a section body child's config item id (block id or panel id),
 // with its optional per-item grid size read from data-size (blocks only;
-pin-slots carry size on the panel config itself).
+// pin-slots carry size on the panel config itself).
 function itemKey(el) {
   if (el.hasAttribute('data-block')) {
     var size = el.getAttribute('data-size') || '';
@@ -694,10 +791,6 @@ function sectionItemsIn(sec) {
   return Array.from(body.children)
     .filter(function (el) { return el.matches('[data-block], .pin-slot'); })
     .map(itemKey);
-}
-
-function sectionItems() {
-  return Array.from(document.querySelectorAll('.sec-body > [data-block], .sec-body > .pin-slot'));
 }
 
 // renderPinned reconciles the section bodies with dashCfg.sections (creating
@@ -860,6 +953,13 @@ function persistSectionsFromDOM() {
       prev.items.forEach(function (it) {
         var id = typeof it === 'string' ? it : it.id;
         if (inDom[id]) return;
+        // A dynamic chart unit (histogram metric, endpoint) that did not
+        // render is gone from the server, not temporarily unavailable —
+        // carrying it forward would resurrect dead charts forever. The
+        // fixed blocks and runtime units keep the carry-forward: their
+        // absence is an availability dip, not a removal.
+        var kind = unitKindOf(id);
+        if (kind === 'hist' || kind === 'ep') return;
         var size = typeof it === 'string' ? '' : (it.size || '');
         items.push(size ? { id: id, size: size } : id);
       });
@@ -887,28 +987,6 @@ function persistSectionsFromDOM() {
   refreshSections();
 }
 
-// moveSectionItem is the move-button entry point for blocks and pinned
-// panels: one flat list across all bands, so ←/→ cross section boundaries.
-function moveSectionItem(btn, dir) {
-  var el = btn.closest('[data-block], .pin-slot');
-  if (!el) return;
-  var items = sectionItems();
-  var from = items.indexOf(el);
-  var to = neighborIndex(items, from, dir);
-  // A panel copy cannot move into a band that already shows the same panel
-  // (the PUT validator rejects the duplicate and a rejected PUT retries
-  // forever): the ←/→ buttons refuse the move the same way the drag does.
-  // The guard is the destination band's OWN slots (:scope >), never its
-  // nested child bands' — a panel may repeat once per band, so a chart shown
-  // in a nested child can still move into the parent.
-  if (to >= 0 && el.classList.contains('pin-slot') &&
-      items[to].closest('[data-section]') !== el.closest('[data-section]')) {
-    var dup = items[to].closest('.sec-body').querySelector(':scope > .pin-slot[data-pin-id="' + cssEsc(el.getAttribute('data-pin-id')) + '"]');
-    if (dup) return;
-  }
-  moveCard(items, from, to, persistSectionsFromDOM);
-}
-
 function renameSection(input) {
   var sec = input.closest('[data-section]');
   if (!sec) return;
@@ -919,19 +997,79 @@ function renameSection(input) {
   persistSectionsFromDOM();
 }
 
+// deleteSection removes a band (the × beside the collapse chevron, edit mode
+// only). A band holding items asks first — deleting it deletes the items with
+// it: the DOM is authoritative, so removing the node and re-persisting drops
+// the band and its subtree from the saved layout. Preset bands come back via
+// Reset layout / a fresh layout, same as any other layout edit.
+function deleteSection(ev, btn) {
+  ev.stopPropagation(); // the header is a collapse click target
+  var sec = btn.closest('[data-section]');
+  if (!sec) return;
+  var id = sec.getAttribute('data-section');
+  var name = sec.getAttribute('data-name') || id;
+  var items = sectionItemsIn(sec);
+  if (items.length && !window.confirm('Delete section "' + name + '" and its ' + items.length + ' item' + (items.length > 1 ? 's' : '') + '?')) return;
+  // Drop the band and its nested child bands from the saved doc BEFORE the
+  // DOM walk: persistSectionsFromDOM carries forward saved bands absent from
+  // the DOM (server-availability protection) and would resurrect the deleted
+  // subtree otherwise.
+  const removed = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    (dashCfg.sections || []).forEach(function (s) {
+      if (s.parent && removed.has(s.parent) && !removed.has(s.id)) { removed.add(s.id); grew = true; }
+    });
+  }
+  dashCfg.sections = (dashCfg.sections || []).filter(function (s) { return !removed.has(s.id); });
+  delete secCollapsed[id];
+  try { localStorage.setItem('golens.collapsed', JSON.stringify(secCollapsed)); } catch (e) {}
+  sec.remove();
+  persistSectionsFromDOM();
+  // The walk above early-returns when the DOM already matches dashCfg (our
+  // filter just applied that change), so persist the deletion explicitly.
+  persistDash();
+}
+
+// setMetricSize records one span for a metric everywhere its chart renders:
+// the card_sizes map (All Metrics / Hooks cards) and every pinned panel's
+// config (My Charts slots). One metric, one size — the two stores are kept
+// in lockstep so the All Metrics card and its pinned clone can never
+// disagree. Empty size = back to the metric's default span.
+function setMetricSize(metric, size) {
+  if (size) {
+    if (!dashCfg.card_sizes) dashCfg.card_sizes = {};
+    dashCfg.card_sizes[metric] = size;
+  } else if (dashCfg.card_sizes) {
+    delete dashCfg.card_sizes[metric];
+  }
+  dashCfg.panels.forEach(function (p) {
+    if (p.metric === metric) p.size = size || undefined;
+  });
+}
+
+// effectiveSize resolves a size change from the paired dropdowns: a blank
+// ("default") axis keeps the chart's CURRENT axis value (default cell 4x4
+// when the chart has no span), and both blank clears back to the chart
+// default — one pick is always enough, never a silent no-op.
+function effectiveSize(selW, selH, current) {
+  if (!selW && !selH) return '';
+  var i = current.indexOf('x');
+  var cw = i >= 0 ? current.slice(0, i) : '4';
+  var ch = i >= 0 ? current.slice(i + 1) : '4';
+  return (selW || cw) + 'x' + (selH || ch);
+}
+
 function setPanelSize(sel) {
   var slot = sel.closest('.pin-slot');
   if (!slot) return;
   var cols = slot.querySelector('.pin-cols');
   var rows = slot.querySelector('.pin-rows');
-  // The pair only forms a span when both axes are chosen; anything else
-  // keeps the chart's default size.
-  var size = cols && rows && cols.value && rows.value ? cols.value + 'x' + rows.value : '';
+  var size = effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(slot));
   var metric = slot.getAttribute('data-pin');
-  for (var i = 0; i < dashCfg.panels.length; i++) {
-    if (dashCfg.panels[i].metric === metric) dashCfg.panels[i].size = size || undefined;
-  }
-  // Copies share the panel's config: restyle every placement of this metric
+  setMetricSize(metric, size);
+  // Copies share the metric's size: restyle every placement of this metric
   // now instead of waiting for the next render pass.
   document.querySelectorAll('.pin-slot').forEach(function (s) {
     if (s.getAttribute('data-pin') === metric) s.className = 'pin-slot card card-grab ' + pinSizeClass(metric);
@@ -939,29 +1077,94 @@ function setPanelSize(sel) {
   persistDash();
 }
 
-// setBlockSize applies the chosen W×H span to a section block's DOM node;
-// persistSectionsFromDOM reads data-size back into the item's size field.
+// setBlockSize applies the chosen W×H span to a section block or chart unit:
+// the span class lands on the node immediately (the visual feedback the old
+// persist-only path lacked), and persistSectionsFromDOM reads data-size back
+// into the item's size field.
 function setBlockSize(sel) {
   var block = sel.closest('.sec-block');
   if (!block) return;
   var cols = block.querySelector('.block-cols');
   var rows = block.querySelector('.block-rows');
-  var size = cols && rows && cols.value && rows.value ? cols.value + 'x' + rows.value : '';
+  var size = effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(block));
   block.setAttribute('data-size', size || '');
-  persistDash();
+  applySpanClass(block, size);
+  persistSectionsFromDOM();
+}
+
+// applySpanClass swaps an element's card-<WxH> span class in place, so a
+// resize is visible without waiting for the next server render.
+function applySpanClass(el, size) {
+  Array.from(el.classList).forEach(function (c) {
+    if (/^card-\d+x\d+$/.test(c)) el.classList.remove(c);
+  });
+  if (size) el.classList.add('card-' + size);
+}
+
+// spanClassOf reads the card-<WxH> span an element currently renders with.
+function spanClassOf(el) {
+  var out = '';
+  el.classList.forEach(function (c) {
+    if (/^card-\d+x\d+$/.test(c)) out = c.slice(5);
+  });
+  return out;
+}
+
+// populateCardSizes fills every metric card's paired width×height dropdowns
+// with the grid axis values, selecting the card's current span (defaulting
+// each axis to 4 — the default cell — so the pair always shows numbers,
+// never placeholder letters). The cards template renders the selects with
+// only the leading "default" entry (it is shared with the HTMX fragments,
+// which don't carry the page data), so this runs on boot and after every
+// swap. Blocks and chart units get their options server-side; only their
+// preselection is synced here.
+function populateCardSizes() {
+  var cols = GoLensConfig.panelCols || [];
+  var rows = GoLensConfig.panelRows || [];
+  document.querySelectorAll('[data-metric]').forEach(function (card) {
+    var size = spanClassOf(card);
+    var i = size.indexOf('x');
+    var w = i >= 0 ? size.slice(0, i) : '4';
+    var h = i >= 0 ? size.slice(i + 1) : '4';
+    var cs = card.querySelector('.card-cols');
+    var rs = card.querySelector('.card-rows');
+    // The server template renders each select with exactly one (default)
+    // option, so "unpopulated" means < 2 options — a zero-options check
+    // would never fire and the dropdowns would stay empty for the life of
+    // the page.
+    if (cs && rs && cs.options.length < 2) {
+      cs.innerHTML = '<option value="">auto</option>' + cols.map(function (c) { return '<option value="' + c + '">' + c + '</option>'; }).join('');
+      rs.innerHTML = '<option value="">auto</option>' + rows.map(function (r) { return '<option value="' + r + '">' + r + '</option>'; }).join('');
+    }
+    if (cs) cs.value = w;
+    if (rs) rs.value = h;
+  });
+  // Blocks and chart units preselect the span they currently render with
+  // (units carry a server-side default); an unsized block selects its
+  // "default" entries.
+  document.querySelectorAll('.sec-block').forEach(function (block) {
+    var cs = block.querySelector('.block-cols');
+    var rs = block.querySelector('.block-rows');
+    if (!cs || !rs) return;
+    var size = spanClassOf(block);
+    var i = size.indexOf('x');
+    cs.value = i >= 0 ? size.slice(0, i) : '';
+    rs.value = i >= 0 ? size.slice(i + 1) : '';
+  });
 }
 
 // setCardSize records a per-card grid span for the metric rendered on a
-// card, persisted through card_sizes on the config PUT path.
+// card (synced into every pinned placement of the same metric) and applies
+// the span to the card immediately. A blank ("default") axis keeps the
+// card's current axis, so one pick is always enough.
 function setCardSize(sel) {
   var card = sel.closest('[data-metric]');
   if (!card) return;
   var cols = card.querySelector('.card-cols');
   var rows = card.querySelector('.card-rows');
-  var size = cols && rows && cols.value && rows.value ? cols.value + 'x' + rows.value : '';
-  var metric = card.getAttribute('data-metric');
-  if (!dashCfg.card_sizes) dashCfg.card_sizes = {};
-  if (size) dashCfg.card_sizes[metric] = size; else delete dashCfg.card_sizes[metric];
+  var size = effectiveSize(cols && cols.value, rows && rows.value, spanClassOf(card));
+  setMetricSize(card.getAttribute('data-metric'), size);
+  applySpanClass(card, size);
   persistDash();
 }
 
@@ -1134,7 +1337,7 @@ function drawLineCharts() {
     fetchJSON('/metrics/history?name=' + encodeURIComponent(g.name) + '&' + g.qs)
       .then(function (s) {
         var points = (s && s.points) || [];
-        g.canvases.forEach(function (c) { drawChart(c, [{ points: points }], {}); });
+        g.canvases.forEach(function (c) { drawChart(c, [{ name: g.name, points: points }], {}); });
       })
       .catch(function () {})
       .then(function () { delete lineInflight[k]; });
@@ -1201,53 +1404,178 @@ function initMetricsDnD() {
   });
 }
 
-// After each HTMX swap: restore custom order, reapply search filter, refresh pins.
-document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); applyFilter(); renderPinned(); applyHookOrder(); });
+// After each HTMX swap: restore custom order, reapply search filter, refresh
+// pins, and repopulate the swapped-in cards' size dropdowns.
+document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); applyFilter(); renderPinned(); applyHookOrder(); populateCardSizes(); });
 
-function saveEpOrder(o) { dashCfg.order.endpoints = o; persistDash(); }
+// --- card data polling ----------------------------------------------------------
+// The card grids no longer swap HTML on every poll: pollCards fetches the
+// server's card projection (?format=cards) and patches each card's value
+// bearing nodes in place — display value, gauge needle + scale, histogram
+// bars, HTTP columns. A full HTMX swap runs only when the card set itself
+// changed (a metric appeared or vanished), so hover tooltips, canvas charts,
+// and scroll position survive ordinary refreshes. Structural edits (pin,
+// reorder, chart type) keep their explicit htmx.ajax swaps.
 
-// Per-endpoint latency chart: polls /metrics/endpoints (JSON), renders
-// p50/p95/p99 bars per endpoint, drag-to-reorder with persisted order.
-function endpointLatency() {
+function patchCard(el, c) {
+  var v = el.querySelector('.metric-value');
+  if (v && v.textContent !== c.display_value) v.textContent = c.display_value;
+  // gauge dial: needle angle, value-row "/ max", scale end labels, aria
+  var needle = el.querySelector('.gauge-needle');
+  if (needle && needle.getAttribute('transform') !== 'rotate(' + c.needle_deg + ' 50 50)') {
+    needle.setAttribute('transform', 'rotate(' + c.needle_deg + ' 50 50)');
+  }
+  if (needle) {
+    var of = el.querySelector('.gauge-scale-of');
+    var maxStr = String(c.max_value);
+    if (of && of.textContent !== '/ ' + maxStr) of.textContent = '/ ' + maxStr;
+    var scaleRow = el.querySelectorAll('.gauge-scale-row span');
+    if (scaleRow.length === 2 && scaleRow[1].textContent !== maxStr) scaleRow[1].textContent = maxStr;
+    var svg = needle.closest('svg[role="img"]');
+    if (svg) {
+      var label = svg.getAttribute('aria-label') || '';
+      var parts = label.split(' on a scale from ');
+      if (parts.length === 2) {
+        var want = parts[0] + ' on a scale from ' + c.min_value + ' to ' + c.max_value;
+        if (label !== want) svg.setAttribute('aria-label', want);
+      }
+    }
+  }
+  // histogram bars: height + tooltip per bucket, in template order
+  var bars = el.querySelectorAll('.bar-chart .bar');
+  if (c.bars && c.bars.length && bars.length === c.bars.length) {
+    c.bars.forEach(function (b, i) {
+      var bar = bars[i];
+      var zero = b.height_pct === 0;
+      var wantClass = 'bar ' + (zero ? 'bar-zero' : 'bar-histogram');
+      if (bar.getAttribute('class') !== wantClass) bar.setAttribute('class', wantClass);
+      if (!zero && bar.style.height !== b.height_pct + '%') bar.style.height = b.height_pct + '%';
+      var tip = bar.querySelector('.bar-tip');
+      if (tip && tip.textContent !== b.label) tip.textContent = b.label;
+    });
+    var stats = el.querySelectorAll('.bar-stats span > span');
+    if (stats.length === 3) {
+      var snap = c.snapshot || {};
+      var want = [String(snap.count || 0), fmtFloatClient(snap.sum || 0) + 's', fmtFloatClient(snap.avg || 0) + 's'];
+      ['count', 'sum', 'avg'].forEach(function (k, i) { if (stats[i].textContent !== want[i]) stats[i].textContent = want[i]; });
+    }
+  }
+  // http status columns
+  var cols = el.querySelectorAll('.http-chart .http-col');
+  if (c.http_columns && c.http_columns.length && cols.length === c.http_columns.length) {
+    c.http_columns.forEach(function (col, i) {
+      var node = cols[i];
+      var bar = node.querySelector('.http-col-bar');
+      var val = node.querySelector('.http-col-value');
+      if (bar && bar.style.height !== col.height_pct + '%') bar.style.height = col.height_pct + '%';
+      if (val && val.textContent !== col.display_value) val.textContent = col.display_value;
+    });
+  }
+}
+
+// fmtFloatClient mirrors the server's fmt float template helper (whole numbers
+// render bare, otherwise two decimals) for the patched bar stats.
+function fmtFloatClient(v) {
+  if (v === Math.trunc(v)) return String(v);
+  return v.toFixed(2);
+}
+
+function pollCards() {
+  if (document.hidden || document.body.dataset.paused) return;
+  const apply = function (url, containerId) {
+    return fetchJSON(url).then(function (cards) {
+      if (!Array.isArray(cards)) return {};
+      const container = document.getElementById(containerId);
+      if (!container) return {};
+      const domNames = Array.from(container.querySelectorAll('[data-metric]')).map(function (el) { return el.getAttribute('data-metric'); }).sort().join(',');
+      const jsonNames = cards.map(function (c) { return c.snapshot && c.snapshot.name; }).sort().join(',');
+      if (domNames !== jsonNames) {
+        // card set changed: only a structural swap renders new/removed cards
+        if (window.htmx) htmx.ajax('GET', url.split('?')[0], '#' + containerId);
+        return {};
+      }
+      const byName = {};
+      cards.forEach(function (c) { if (c.snapshot) byName[c.snapshot.name] = c; });
+      return byName;
+    }).catch(function () { return {}; });
+  };
+  Promise.all([apply('/metrics/data?format=cards', 'charts'), apply('/metrics/hooks?format=cards', 'hooks')]).then(function (results) {
+    const byName = Object.assign({}, results[0], results[1]);
+    const names = Object.keys(byName);
+    if (!names.length) return;
+    // patch every card carrying the metric anywhere on the page: the two
+    // grids and pinned clones in layout sections (which the old HTML poll
+    // never refreshed at all)
+    let patched = 0;
+    document.querySelectorAll('[data-metric]').forEach(function (el) {
+      const c = byName[el.getAttribute('data-metric')];
+      if (c) { patchCard(el, c); patched++; }
+    });
+    if (patched) document.body.dispatchEvent(new CustomEvent('golens-poll'));
+  });
+}
+setInterval(pollCards, POLL_MS);
+pollCards();
+
+// --- per-chart-unit components -------------------------------------------------
+// The composite chart blocks (runtime health, histogram time-series, endpoint
+// latency) dissolved into individual chart units the section layout places.
+// One small Alpine component per unit kind: it fetches only the series its
+// chart draws, on the page poll interval, re-resolving the band's effective
+// timeframe each pass so selector changes land without a reload.
+
+// unitTicker wires the shared poll lifecycle (page interval, hidden-tab and
+// timeframe-change gates) onto a unit's refresh callback.
+function unitTicker(el, refresh) {
+  var tick = function () { if (!document.hidden) refresh(); };
+  refresh();
+  setInterval(tick, POLL_MS);
+  window.addEventListener('golens-tf', tick);
+}
+
+// unitHistory fetches the named series batch with the element's effective
+// timeframe (band override, else the dashboard-global window).
+function unitHistory(names, el) {
+  return fetchJSON('/metrics/history?names=' + encodeURIComponent(names.join(',')) + '&' + historyQS(effectiveDuration(el)));
+}
+
+// lastPoint returns a series' latest value, or the fallback when empty.
+function lastPoint(points, fallback) {
+  return points.length ? points[points.length - 1].v : fallback;
+}
+
+// Endpoint latency unit: p50 / p95 / p99 bars for the endpoint named on the
+// root element (data-method / data-path). Polls the shared endpoints payload
+// and picks its own entry; a zeroed stand-in covers the pre-traffic state.
+function epUnit() {
   return {
-    raw: [],
-    bump: 0,
-    drag: null,
-    init() { this.load(); setInterval(() => { if (!document.hidden) this.load(); }, POLL_MS); },
-    get endpoints() {
-      this.bump; // reactive trigger for manual reorders
-      var ord = dashCfg.order.endpoints || [];
-      var key = function (e) { return e.method + ' ' + e.path; };
-      var idx = function (e) { var i = ord.indexOf(key(e)); return i < 0 ? Infinity : i; };
-      return this.raw.slice().sort(function (a, b) { return idx(a) - idx(b); });
+    method: '', path: '', snap: null,
+    init() {
+      var root = this.$el;
+      this.method = root.getAttribute('data-method');
+      this.path = root.getAttribute('data-path');
+      var self = this;
+      unitTicker(root, function () { self.refresh(); });
     },
-    load() {
-      fetchJSON('/metrics/endpoints').then(d => { this.raw = d || []; }).catch(() => {});
+    get d() { return this.snap || { count: 0, avg: 0, p50: 0, p95: 0, p99: 0 }; },
+    refresh() {
+      var self = this;
+      fetchJSON('/metrics/endpoints').then(function (list) {
+        self.snap = (list || []).find(function (e) { return e.method === self.method && e.path === self.path; }) || null;
+      }).catch(function () {});
     },
-    start(i) { if (!editMode()) return; this.drag = i; },
-    drop(i) {
-      if (this.drag === null) return;
-      var from = this.drag;
-      this.drag = null;
-      this.move(from, i - from);
-    },
-    move(i, d) {
-      if (!editMode()) return;
-      var keys = this.endpoints.map(function (e) { return e.method + ' ' + e.path; });
-      if (moveCard(keys, i, i + d, function () { saveEpOrder(keys); })) this.bump++;
-    },
-    // Calculate height relative to each endpoint's p99 (the highest bar)
-    h(endpoint, value) {
-      var max = endpoint.p99 || 0.001;
-      return Math.max(2, Math.round((value / max) * 100));
+    // Bar height relative to this endpoint's p99 (the tallest bar).
+    h(v) {
+      var max = this.d.p99 || 0.001;
+      return Math.max(2, Math.round((v / max) * 100));
     },
     fmt(v) { if (v >= 1) return v.toFixed(2); if (v >= 0.01) return v.toFixed(3); return v.toFixed(4); }
   };
 }
 
 // Hooks section: reorder support for hook metrics. The grid's drag-and-drop
-// is the delegated listener in setupDnD; move buttons share moveGridCard
-// with the All Metrics grid (both render the same cards template).
+// is the delegated listener in setupDnD; hook cards carry the same per-card
+// size dropdowns as the All Metrics grid (both render the cards template).
 function hooksSection() {
   return {
     init() { this.setupDnD(); },
@@ -1310,6 +1638,31 @@ function applyHookOrder() {
   cards.forEach(function (c) { parent.appendChild(c); });
 }
 
+// Cardinality stat units: one Alpine component per stat tile (series /
+// dropped). The cap tile is pure config (cardinalityCap) and polls nothing.
+function cardinalityStat(kind) {
+  return {
+    metrics: [],
+    init() {
+      var self = this;
+      unitTicker(this.$el, function () { self.refresh(); });
+    },
+    refresh() {
+      var self = this;
+      fetchJSON('/metrics/cardinality').then(function (d) { self.metrics = d || []; }).catch(function () {});
+    },
+    get totalSeries() { return this.metrics.reduce(function (s, m) { return s + m.series; }, 0); },
+    get totalDropped() { return this.metrics.reduce(function (s, m) { return s + m.dropped; }, 0); },
+    get metricCount() { return this.metrics.length; }
+  };
+}
+
+function cardinalityCap(maxSeries) {
+  return {
+    maxSeries: maxSeries || 0
+  };
+}
+
 // Cardinality panel: polls /metrics/cardinality and shows per-metric series
 // stats. Visibility/collapse is owned by the generic section header, so the
 // component only feeds data.
@@ -1343,7 +1696,7 @@ document.addEventListener('DOMContentLoaded', function () {
     initSectionsUI();
     loadDash();
   }
-  sortCharts(); applyFilter(); initMetricsDnD(); renderPinned();
+  sortCharts(); applyFilter(); initMetricsDnD(); renderPinned(); populateCardSizes(); populateSectionOptions();
   try {
     if (sessionStorage.getItem('golens.paused') === '1') {
       setPaused(true);
@@ -1452,6 +1805,13 @@ setInterval(pollAlertStatus, POLL_MS);
     ring.setAttribute('stroke', ok ? '#34d399' : '#ef4444');
     pollAlertStatus(); // refresh the status dot/pill on the same poll tick
   });
+  // The JSON card poller doesn't travel through HTMX; reset the ring and the
+  // status dot on its ticks too.
+  document.body.addEventListener('golens-poll', function () {
+    start = performance.now();
+    ring.setAttribute('stroke', '#34d399');
+    pollAlertStatus();
+  });
 })();
 
 // --- shared canvas line chart -------------------------------------------------
@@ -1478,6 +1838,8 @@ function drawChart(canvasId, series, opts) {
     ctx.font = '11px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.fillText('no data yet', W / 2, H / 2);
+    canvas._chartState = null;
+    canvas._chartRedraw = function () { drawChart(canvas, series, opts); };
     return;
   }
 
@@ -1565,188 +1927,300 @@ function drawChart(canvasId, series, opts) {
     ctx.arc(xPos(last.t), yPos(last.v), 3, 0, Math.PI * 2);
     ctx.fill();
   });
+
+  // Render state for the hover tooltip (see drawChartHover): re-attached on
+  // every redraw, so htmx swaps that recreate the canvas stay covered.
+  canvas._chartState = { series: series, xPos: xPos, yPos: yPos, pad: pad, W: W, H: H, fmt: opts.fmtY || null };
+  if (!canvas._chartRedraw || canvas._chartRedraw._base) {
+    var baseRedraw = function () { drawChart(canvas, series, opts); };
+    baseRedraw._base = true;
+    canvas._chartRedraw = baseRedraw;
+  }
 }
 
-// --- Runtime Health: time-series charts ----------------------------------------
+// --- line chart hover ----------------------------------------------------------
+// Hovering a chart shows what each line is (series name) and its value under
+// the cursor, with a marker dot and a timestamp row. One delegated listener
+// pair on document serves every chart canvas on the page, including ones htmx
+// swaps in later — no per-canvas wiring to forget.
 
-function runtimeHealth() {
-  var metrics = [
-    { key: 'go_memstats_sys_bytes' },
-    { key: 'go_memstats_heap_inuse_bytes' },
-    { key: 'go_memstats_alloc_bytes' },
-    { key: 'go_memstats_heap_objects' },
-    { key: 'cpu_usage_percent' },
-    { key: 'go_goroutines' }
-  ];
-  // rtCards lists the runtime cards in current DOM order. Indexes are always
-  // derived from it — never hard-coded — so drag and buttons stay correct
-  // after a reorder.
-  function rtCards() {
-    return Array.from(document.getElementById('runtime-charts').querySelectorAll('.rt-card'));
+function clearChartHover(c) {
+  if (c._chartRedraw) c._chartRedraw();
+}
+
+function drawChartHover(c, mx, my) {
+  var st = c._chartState;
+  if (!st) return;
+  clearChartHover(c);
+  var ctx = c.getContext('2d');
+  var colors = ['#34d399', '#38bdf8', '#f59e0b', '#f472b6'];
+  var rows = [], hoverT = null;
+  st.series.forEach(function (s, si) {
+    var pts = s.points;
+    if (!pts.length) return;
+    // nearest sample to the cursor's x
+    var best = pts[0], bd = Infinity;
+    pts.forEach(function (p) {
+      var d = Math.abs(st.xPos(p.t) - mx);
+      if (d < bd) { bd = d; best = p; }
+    });
+    var x = st.xPos(best.t), y = st.yPos(best.v);
+    var color = colors[si % colors.length];
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1; ctx.stroke();
+    rows.push({ color: color, name: s.name || ('series ' + (si + 1)), value: (st.fmt || fmtCount)(best.v) });
+    if (hoverT === null) hoverT = best.t;
+  });
+  if (!rows.length) return;
+  var d = new Date(hoverT * 1000);
+  rows.unshift({
+    name: d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0') + ':' + d.getSeconds().toString().padStart(2, '0'),
+    value: '', time: true
+  });
+
+  // tooltip box: swatch + name left, value right-aligned
+  ctx.font = '11px ui-monospace, monospace';
+  var pad = 6, sw = 8, gap = 6, lineH = 15;
+  var wMax = 0;
+  rows.forEach(function (r) {
+    r.nw = ctx.measureText(r.name).width;
+    r.vw = r.value ? ctx.measureText(r.value).width : 0;
+    wMax = Math.max(wMax, r.nw + (r.vw ? gap + r.vw : 0));
+  });
+  var bw = Math.ceil(wMax) + pad * 2 + (rows.some(r => !r.time) ? sw + gap : 0);
+  var bh = rows.length * lineH + pad * 2;
+  var bx = mx + 14;
+  if (bx + bw > st.W) bx = Math.max(0, mx - bw - 14);
+  var by = my - bh - 10;
+  if (by < 0) by = Math.min(my + 14, st.H - bh);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 4); else ctx.rect(bx, by, bw, bh);
+  ctx.fill(); ctx.stroke();
+
+  ctx.textAlign = 'left';
+  rows.forEach(function (r, i) {
+    var ty = by + pad + i * lineH + 9;
+    var tx = bx + pad;
+    if (!r.time) {
+      ctx.fillStyle = r.color;
+      ctx.fillRect(tx, ty - 7, sw, sw);
+      tx += sw + gap;
+    }
+    ctx.fillStyle = r.time ? '#64748b' : '#94a3b8';
+    ctx.fillText(r.name, tx, ty);
+    if (r.value) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'right';
+      ctx.fillText(r.value, bx + bw - pad, ty);
+      ctx.textAlign = 'left';
+    }
+  });
+}
+
+document.addEventListener('mousemove', function (e) {
+  var c = e.target;
+  if (!(c instanceof HTMLCanvasElement) || !c._chartState) return;
+  var rect = c.getBoundingClientRect();
+  var mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return;
+  drawChartHover(c, mx, my);
+});
+document.addEventListener('mouseout', function (e) {
+  var c = e.target;
+  if (c instanceof HTMLCanvasElement && c._chartState && (!e.relatedTarget || e.relatedTarget !== c)) {
+    clearChartHover(c);
   }
+});
+
+// --- runtime chart units --------------------------------------------------------
+
+// Runtime unit ids and the metric series each chart draws.
+var RT_MEM_KEYS = ['go_memstats_sys_bytes', 'go_memstats_heap_inuse_bytes', 'go_memstats_alloc_bytes', 'go_memstats_heap_objects'];
+
+// Memory Overview unit: the three byte series on the left axis, heap objects
+// overlaid on the right.
+function rtMemoryChart() {
   return {
-    duration: '1h',
+    currentSysBytes: 0, currentHeapInuse: 0, currentMem: 0, currentHeapObj: 0,
     series: {},
-    currentSysBytes: 0, currentHeapInuse: 0, currentMem: 0, currentHeapObj: 0, cpuPct: 0, currentGoro: 0,
-    drag: null,
-    init() { this.refresh(); setInterval(() => { if (!document.hidden) this.refresh(); }, POLL_MS); window.addEventListener('golens-tf', () => this.refresh()); },
-    start(e) {
-      if (!editMode()) return;
-      var card = e.target.closest('.rt-card');
-      if (!card) return;
-      this.drag = rtCards().indexOf(card);
-      card.classList.add('dragging');
-    },
-    dragEnd(e) {
-      this.drag = null;
-      var card = e.target.closest('.rt-card');
-      if (card) card.classList.remove('dragging');
-    },
-    drop(e) {
-      if (this.drag === null) return;
-      var from = this.drag;
-      this.drag = null;
-      var card = e.target.closest('.rt-card');
-      if (card) card.classList.remove('dragging');
-      // after/before move nodes cleanly even when the two cards live in
-      // different containers (the memory card is a direct child of
-      // #runtime-charts, the CPU/goroutine cards sit inside the inner grid).
-      var cards = rtCards();
-      moveCard(cards, from, cards.indexOf(card), function () {});
-    },
-    move(e, d) {
-      var card = e.target.closest('.rt-card');
-      if (!card) return;
-      var cards = rtCards();
-      var from = cards.indexOf(card);
-      moveCard(cards, from, neighborIndex(cards, from, d), function () {});
+    init() {
+      var self = this;
+      unitTicker(document.getElementById('rt-mem'), function () { self.refresh(); });
     },
     refresh() {
-      // The charts anchor to their band's runtime block (block ids render at
-      // most once, so the id is unique); re-resolved every pass so selector
-      // changes land on the next refresh without a page reload.
-      this.duration = effectiveDuration(document.getElementById('runtime-charts'));
-      metrics.forEach(m => {
-        fetchJSON('/metrics/history?name=' + m.key + '&' + historyQS(this.duration))
-          .then(d => {
-            this.series[m.key] = d.points || [];
-            // update current values from last point
-            if (d.points && d.points.length) {
-              var last = d.points[d.points.length - 1].v;
-              if (m.key === 'go_memstats_sys_bytes') this.currentSysBytes = last;
-              if (m.key === 'go_memstats_heap_inuse_bytes') this.currentHeapInuse = last;
-              if (m.key === 'go_memstats_alloc_bytes') this.currentMem = last;
-              if (m.key === 'go_memstats_heap_objects') this.currentHeapObj = last;
-              if (m.key === 'cpu_usage_percent') this.cpuPct = last;
-              if (m.key === 'go_goroutines') this.currentGoro = Math.round(last);
-            }
-            this.draw();
-          }).catch(() => {});
-      });
+      var self = this;
+      var el = document.getElementById('rt-mem');
+      if (!el) return;
+      unitHistory(RT_MEM_KEYS, el).then(function (h) {
+        RT_MEM_KEYS.forEach(function (k) { self.series[k] = (h && h[k] && h[k].points) || []; });
+        self.currentSysBytes = lastPoint(self.series['go_memstats_sys_bytes'], self.currentSysBytes);
+        self.currentHeapInuse = lastPoint(self.series['go_memstats_heap_inuse_bytes'], self.currentHeapInuse);
+        self.currentMem = lastPoint(self.series['go_memstats_alloc_bytes'], self.currentMem);
+        self.currentHeapObj = lastPoint(self.series['go_memstats_heap_objects'], self.currentHeapObj);
+        self.draw();
+      }).catch(function () {});
       // also fetch current snapshot for live values
-      fetchJSON('/metrics/data?format=json').then(snaps => {
-        (snaps || []).forEach(s => {
-          if (s.name === 'go_memstats_sys_bytes') this.currentSysBytes = s.value;
-          if (s.name === 'go_memstats_heap_inuse_bytes') this.currentHeapInuse = s.value;
-          if (s.name === 'go_memstats_alloc_bytes') this.currentMem = s.value;
-          if (s.name === 'go_memstats_heap_objects') this.currentHeapObj = s.value;
-          if (s.name === 'cpu_usage_percent') this.cpuPct = s.value;
-          if (s.name === 'go_goroutines') this.currentGoro = Math.round(s.value);
+      fetchJSON('/metrics/data?format=json').then(function (snaps) {
+        (snaps || []).forEach(function (s) {
+          if (s.name === 'go_memstats_sys_bytes') self.currentSysBytes = s.value;
+          if (s.name === 'go_memstats_heap_inuse_bytes') self.currentHeapInuse = s.value;
+          if (s.name === 'go_memstats_alloc_bytes') self.currentMem = s.value;
+          if (s.name === 'go_memstats_heap_objects') self.currentHeapObj = s.value;
         });
-      }).catch(() => {});
+      }).catch(function () {});
     },
     draw() {
-      // Memory: all 4 metrics (3 byte metrics on left axis, objects on right axis)
       var memByteSeries = [
-        { points: this.series['go_memstats_sys_bytes'] || [] },
-        { points: this.series['go_memstats_heap_inuse_bytes'] || [] },
-        { points: this.series['go_memstats_alloc_bytes'] || [] }
+        { name: 'go_memstats_sys_bytes', points: this.series['go_memstats_sys_bytes'] || [] },
+        { name: 'go_memstats_heap_inuse_bytes', points: this.series['go_memstats_heap_inuse_bytes'] || [] },
+        { name: 'go_memstats_alloc_bytes', points: this.series['go_memstats_alloc_bytes'] || [] }
       ];
       drawChart('rt-mem', memByteSeries, { fmtY: fmtBytes, padRight: 50 });
       // overlay heap objects on same canvas with right axis
       var heapObjPts = this.series['go_memstats_heap_objects'] || [];
-      if (heapObjPts.length) {
-        var canvas = document.getElementById('rt-mem');
-        if (canvas) {
-          var ctx = canvas.getContext('2d');
-          var rect = canvas.getBoundingClientRect();
-          var W = rect.width, H = rect.height;
-          var pad = { top: 8, right: 50, bottom: 20, left: 50 };
-          var cw = W - pad.left - pad.right;
-          var ch = H - pad.top - pad.bottom;
-          var tMin = Infinity, tMax = -Infinity;
-          memByteSeries.forEach(s => s.points.forEach(p => { tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t); }));
-          heapObjPts.forEach(p => { tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t); });
-          var tRange = tMax - tMin || 1;
-          var gMin = Infinity, gMax = -Infinity;
-          heapObjPts.forEach(p => { gMin = Math.min(gMin, p.v); gMax = Math.max(gMax, p.v); });
-          if (gMin === gMax) { gMin *= 0.9; gMax *= 1.1; }
-          var range = gMax - gMin;
-          function xP(t) { return pad.left + ((t - tMin) / tRange) * cw; }
-          function yP(v) { return pad.top + ch - ((v - gMin) / range) * ch; }
-          ctx.strokeStyle = '#f59e0b';
-          ctx.lineWidth = 1.5;
-          ctx.setLineDash([4, 3]);
-          ctx.beginPath();
-          heapObjPts.forEach((p, i) => { i === 0 ? ctx.moveTo(xP(p.t), yP(p.v)) : ctx.lineTo(xP(p.t), yP(p.v)); });
-          ctx.stroke();
-          ctx.setLineDash([]);
-          ctx.fillStyle = '#f59e0b';
-          ctx.font = '10px ui-monospace, monospace';
-          ctx.textAlign = 'left';
-          for (var i = 0; i <= 4; i++) {
-            var v = gMax - (range * i / 4);
-            ctx.fillText(fmtCount(v), pad.left + cw + 4, pad.top + (ch * i / 4) + 3);
-          }
-        }
+      if (!heapObjPts.length) return;
+      var canvas = document.getElementById('rt-mem');
+      if (!canvas) return;
+      var ctx = canvas.getContext('2d');
+      var rect = canvas.getBoundingClientRect();
+      var W = rect.width, H = rect.height;
+      var pad = { top: 8, right: 50, bottom: 20, left: 50 };
+      var cw = W - pad.left - pad.right;
+      var ch = H - pad.top - pad.bottom;
+      var tMin = Infinity, tMax = -Infinity;
+      memByteSeries.forEach(s => s.points.forEach(p => { tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t); }));
+      heapObjPts.forEach(p => { tMin = Math.min(tMin, p.t); tMax = Math.max(tMax, p.t); });
+      var tRange = tMax - tMin || 1;
+      var gMin = Infinity, gMax = -Infinity;
+      heapObjPts.forEach(p => { gMin = Math.min(gMin, p.v); gMax = Math.max(gMax, p.v); });
+      if (gMin === gMax) { gMin *= 0.9; gMax *= 1.1; }
+      var range = gMax - gMin;
+      function xP(t) { return pad.left + ((t - tMin) / tRange) * cw; }
+      function yP(v) { return pad.top + ch - ((v - gMin) / range) * ch; }
+      ctx.strokeStyle = '#f59e0b';
+      ctx.lineWidth = 1.5;
+      ctx.setLineDash([4, 3]);
+      ctx.beginPath();
+      heapObjPts.forEach((p, i) => { i === 0 ? ctx.moveTo(xP(p.t), yP(p.v)) : ctx.lineTo(xP(p.t), yP(p.v)); });
+      ctx.stroke();
+      ctx.setLineDash([]);
+      ctx.fillStyle = '#f59e0b';
+      ctx.font = '10px ui-monospace, monospace';
+      ctx.textAlign = 'left';
+      for (var i = 0; i <= 4; i++) {
+        var v = gMax - (range * i / 4);
+        ctx.fillText(fmtCount(v), pad.left + cw + 4, pad.top + (ch * i / 4) + 3);
       }
-      // CPU + goroutines (dual axis)
-      var cpuPts = this.series['cpu_usage_percent'] || [];
-      var goroPts = this.series['go_goroutines'] || [];
-      drawChart('rt-cpu', [{ points: cpuPts }], { fmtY: v => v.toFixed(0) + '%', padRight: 40 });
-      // overlay goroutines on same canvas
-      if (goroPts.length) {
-        var cpuCanvas = document.getElementById('rt-cpu');
-        if (cpuCanvas) {
-          var cctx = cpuCanvas.getContext('2d');
-          var crect = cpuCanvas.getBoundingClientRect();
-          var cW = crect.width, cH = crect.height;
-          var cpad = { top: 8, right: 40, bottom: 20, left: 50 };
-          var ccw = cW - cpad.left - cpad.right;
-          var cch = cH - cpad.top - cpad.bottom;
-          var ctMin = Infinity, ctMax = -Infinity;
-          cpuPts.forEach(p => { ctMin = Math.min(ctMin, p.t); ctMax = Math.max(ctMax, p.t); });
-          goroPts.forEach(p => { ctMin = Math.min(ctMin, p.t); ctMax = Math.max(ctMax, p.t); });
-          var ctRange = ctMax - ctMin || 1;
-          var cgMin = Infinity, cgMax = -Infinity;
-          goroPts.forEach(p => { cgMin = Math.min(cgMin, p.v); cgMax = Math.max(cgMax, p.v); });
-          if (cgMin === cgMax) { cgMin *= 0.9; cgMax *= 1.1; }
-          var crange = cgMax - cgMin;
-          function cxP(t) { return cpad.left + ((t - ctMin) / ctRange) * ccw; }
-          function cyP(v) { return cpad.top + cch - ((v - cgMin) / crange) * cch; }
-          cctx.strokeStyle = '#38bdf8';
-          cctx.lineWidth = 1.5;
-          cctx.setLineDash([4, 3]);
-          cctx.beginPath();
-          goroPts.forEach((p, i) => { i === 0 ? cctx.moveTo(cxP(p.t), cyP(p.v)) : cctx.lineTo(cxP(p.t), cyP(p.v)); });
-          cctx.stroke();
-          cctx.setLineDash([]);
-          cctx.fillStyle = '#38bdf8';
-          cctx.font = '10px ui-monospace, monospace';
-          cctx.textAlign = 'left';
-          for (var n = 0; n <= 4; n++) {
-            var cv = cgMax - (crange * n / 4);
-            cctx.fillText(Math.round(cv).toString(), cpad.left + ccw + 4, cpad.top + (cch * n / 4) + 3);
-          }
-        }
-      }
-      // Goroutines
-      drawChart('rt-goro', [{ points: this.series['go_goroutines'] || [] }], { fmtY: v => Math.round(v).toString() });
+      // Hover-clear must restore this card's dashed right-axis overlay too, not
+      // just the base drawChart output.
+      var comp = this;
+      var memCanvas = document.getElementById('rt-mem');
+      if (memCanvas) memCanvas._chartRedraw = function () { comp.draw(); };
     }
   };
 }
 
-// --- Histogram Time-Series component --------------------------------------------
+// CPU Usage unit: cpu percent with goroutines overlaid on the right axis.
+function rtCpuChart() {
+  return {
+    cpuPct: 0,
+    series: {},
+    init() {
+      var self = this;
+      unitTicker(document.getElementById('rt-cpu'), function () { self.refresh(); });
+    },
+    refresh() {
+      var self = this;
+      var el = document.getElementById('rt-cpu');
+      if (!el) return;
+      unitHistory(['cpu_usage_percent', 'go_goroutines'], el).then(function (h) {
+        self.series.cpu = (h && h.cpu_usage_percent && h.cpu_usage_percent.points) || [];
+        self.series.goro = (h && h.go_goroutines && h.go_goroutines.points) || [];
+        self.cpuPct = lastPoint(self.series.cpu, self.cpuPct);
+        self.draw();
+      }).catch(function () {});
+      fetchJSON('/metrics/data?format=json').then(function (snaps) {
+        (snaps || []).forEach(function (s) {
+          if (s.name === 'cpu_usage_percent') self.cpuPct = s.value;
+        });
+      }).catch(function () {});
+    },
+    draw() {
+      var cpuPts = this.series.cpu || [];
+      var goroPts = this.series.goro || [];
+      drawChart('rt-cpu', [{ name: 'cpu_usage_percent', points: cpuPts }], { fmtY: v => v.toFixed(0) + '%', padRight: 40 });
+      // overlay goroutines on same canvas
+      if (!goroPts.length) return;
+      var cpuCanvas = document.getElementById('rt-cpu');
+      if (!cpuCanvas) return;
+      var cctx = cpuCanvas.getContext('2d');
+      var crect = cpuCanvas.getBoundingClientRect();
+      var cW = crect.width, cH = crect.height;
+      var cpad = { top: 8, right: 40, bottom: 20, left: 50 };
+      var ccw = cW - cpad.left - cpad.right;
+      var cch = cH - cpad.top - cpad.bottom;
+      var ctMin = Infinity, ctMax = -Infinity;
+      cpuPts.forEach(p => { ctMin = Math.min(ctMin, p.t); ctMax = Math.max(ctMax, p.t); });
+      goroPts.forEach(p => { ctMin = Math.min(ctMin, p.t); ctMax = Math.max(ctMax, p.t); });
+      var ctRange = ctMax - ctMin || 1;
+      var cgMin = Infinity, cgMax = -Infinity;
+      goroPts.forEach(p => { cgMin = Math.min(cgMin, p.v); cgMax = Math.max(cgMax, p.v); });
+      if (cgMin === cgMax) { cgMin *= 0.9; cgMax *= 1.1; }
+      var crange = cgMax - cgMin;
+      function cxP(t) { return cpad.left + ((t - ctMin) / ctRange) * ccw; }
+      function cyP(v) { return cpad.top + cch - ((v - cgMin) / crange) * cch; }
+      cctx.strokeStyle = '#38bdf8';
+      cctx.lineWidth = 1.5;
+      cctx.setLineDash([4, 3]);
+      cctx.beginPath();
+      goroPts.forEach((p, i) => { i === 0 ? cctx.moveTo(cxP(p.t), cyP(p.v)) : cctx.lineTo(cxP(p.t), cyP(p.v)); });
+      cctx.stroke();
+      cctx.setLineDash([]);
+      cctx.fillStyle = '#38bdf8';
+      cctx.font = '10px ui-monospace, monospace';
+      cctx.textAlign = 'left';
+      for (var n = 0; n <= 4; n++) {
+        var cv = cgMax - (crange * n / 4);
+        cctx.fillText(Math.round(cv).toString(), cpad.left + ccw + 4, cpad.top + (cch * n / 4) + 3);
+      }
+      // Same overlay-restore rule as the memory card.
+      var comp = this;
+      cpuCanvas._chartRedraw = function () { comp.draw(); };
+    }
+  };
+}
+
+// App Goroutines unit: the goroutine count series alone.
+function rtGoroChart() {
+  return {
+    currentGoro: 0,
+    init() {
+      var self = this;
+      unitTicker(document.getElementById('rt-goro'), function () { self.refresh(); });
+    },
+    refresh() {
+      var self = this;
+      var el = document.getElementById('rt-goro');
+      if (!el) return;
+      unitHistory(['go_goroutines'], el).then(function (h) {
+        var pts = (h && h.go_goroutines && h.go_goroutines.points) || [];
+        self.currentGoro = Math.round(lastPoint(pts, self.currentGoro));
+        drawChart(el, [{ name: 'go_goroutines', points: pts }], { fmtY: v => Math.round(v).toString() });
+      }).catch(function () {});
+      fetchJSON('/metrics/data?format=json').then(function (snaps) {
+        (snaps || []).forEach(function (s) {
+          if (s.name === 'go_goroutines') self.currentGoro = Math.round(s.value);
+        });
+      }).catch(function () {});
+    }
+  };
+}
+
+// --- histogram chart unit --------------------------------------------------------
 
 // Bucket palette shared by the stacked-area chart and its legend swatches —
 // one array, so a legend entry always matches its chart color.
@@ -1760,182 +2234,148 @@ var bucketColors = [
   'rgba(216, 180, 254, 0.7)',  // purple-300
 ];
 
-function histogramTimeSeries() {
+// Histogram unit: one metric's bucket distribution over time. The unit's
+// name arrives on the root element (data-name); the server rendered the
+// legend bounds, this component colors them with the shared palette and
+// draws the stacked area.
+function histUnit() {
   return {
-    duration: '1h',
-    histogramMetrics: [],
-    timer: null,
-
+    name: '',
     init() {
-      this.refresh();
-      this.timer = setInterval(() => { if (!document.hidden) this.refresh(); }, POLL_MS);
-      window.addEventListener('golens-tf', () => this.refresh());
+      var root = this.$el;
+      this.name = root.getAttribute('data-name');
+      // Legend swatches take the palette color of their bucket index.
+      var spans = root.querySelectorAll('.chart-legend-bucket span');
+      spans.forEach(function (s, i) { s.style.color = bucketColors[i % bucketColors.length]; });
+      var self = this;
+      unitTicker(root, function () { self.refresh(); });
     },
-
-    async refresh() {
-      // Re-resolve the effective timeframe every pass so selector changes
-      // land on the next refresh without a page reload.
-      this.duration = effectiveDuration(document.getElementById('histogram-timeseries'));
-      try {
-        // Fetch all histogram metrics from current data
-        var metrics = await fetchJSON('/metrics/data?format=json');
-        var histogramCards = (metrics || []).filter(c => c.type === 'histogram');
-
-        // Build histogram metrics list. The overflow bucket serializes
-        // upper_bound 0 as its marker — filter on the overflow flag, not the
-        // bound value, or a legitimately registered 0 bound would drop from
-        // the legend while the chart still draws it.
-        this.histogramMetrics = histogramCards.map(card => ({
-          name: card.name,
-          description: card.description || '',
-          bounds: (card.buckets || []).filter(b => !b.overflow).map(b => b.upper_bound)
-        }));
-        if (!this.histogramMetrics.length) return;
-
-        // One batch request for every histogram series — the N+1 sequential
-        // fetches this loop used to make are served by /metrics/history?names=.
-        var names = this.histogramMetrics.map(m => m.name).join(',');
-        var histories = await fetchJSON('/metrics/history?names=' + encodeURIComponent(names) + '&' + historyQS(this.duration));
-
-        for (const metric of this.histogramMetrics) {
-          var history = (histories || {})[metric.name] || {};
-          metric.points = history.points || [];
-          metric.histogramBounds = history.histogram_bounds || [];
-
-          // Render stacked area chart
-          this.renderHistogramChart(metric);
-        }
-      } catch (e) {
-        console.error('Failed to fetch histogram time-series:', e);
-      }
-    },
-
-    renderHistogramChart(metric) {
-      var canvasId = 'hist-ts-' + metric.name;
-      var canvas = document.getElementById(canvasId);
-      if (!canvas || !metric.points.length) return;
-
-      var ctx = canvas.getContext('2d');
-      var rect = canvas.getBoundingClientRect();
-      var W = rect.width, H = rect.height;
-
-      // Handle high-DPI displays
-      var dpr = window.devicePixelRatio || 1;
-      canvas.width = W * dpr;
-      canvas.height = H * dpr;
-      ctx.scale(dpr, dpr);
-
-      var pad = { top: 15, right: 20, bottom: 30, left: 45 };
-      var cw = W - pad.left - pad.right;
-      var ch = H - pad.top - pad.bottom;
-
-      // Clear canvas
-      ctx.clearRect(0, 0, W, H);
-
-      // Find time range. A single-timestamp series (fresh process / sparse
-      // traffic) has a zero-width x domain, which no tRange alone can widen
-      // (t - tMin stays 0 for every vertex); anchor the domain at
-      // [tMax - durSec, tMax] instead, so the point sits at the right edge
-      // and the polygon and axis labels share one full-width domain.
-      var tMin = Infinity, tMax = -Infinity;
-      metric.points.forEach(p => {
-        tMin = Math.min(tMin, p.t);
-        tMax = Math.max(tMax, p.t);
-      });
-      var dm = /^(\d+)([mhdw])$/.exec(this.duration || '');
-      var durSec = dm ? dm[1] * { m: 60, h: 3600, d: 86400, w: 604800 }[dm[2]] : 0;
-      if (this.duration === 'custom' && tfStartSec) durSec = Math.max(1, Math.floor(Date.now() / 1000) - tfStartSec);
-      if (tMax === tMin) {
-        tMin = tMax - (durSec || 1);
-      }
-      var tRange = tMax - tMin;
-
-      // Find max bucket count across all buckets for Y-axis scaling
-      var maxCount = 0;
-      metric.points.forEach(p => {
-        if (p.histogram_buckets) {
-          p.histogram_buckets.forEach(b => {
-            maxCount = Math.max(maxCount, b.count);
-          });
-        }
-      });
-      if (maxCount === 0) maxCount = 1;
-
-      // Helper functions
-      function xP(t) { return pad.left + ((t - tMin) / tRange) * cw; }
-      function yP(v) { return pad.top + ch - (v / maxCount) * ch; }
-
-      // Draw stacked area chart for each bucket
-      var numBuckets = metric.histogramBounds.length;
-      for (var bucketIdx = 0; bucketIdx < numBuckets; bucketIdx++) {
-        var bound = metric.histogramBounds[bucketIdx];
-        var color = bucketColors[bucketIdx % bucketColors.length];
-
-        ctx.beginPath();
-        ctx.moveTo(xP(tMin), yP(0));
-
-        // Build the stacked area
-        for (const pt of metric.points) {
-          if (!pt.histogram_buckets || !pt.histogram_buckets[bucketIdx]) continue;
-          var cumulativeCount = 0;
-
-          // Sum counts for this bucket and all below it
-          for (var i = 0; i <= bucketIdx; i++) {
-            if (pt.histogram_buckets[i]) {
-              cumulativeCount += pt.histogram_buckets[i].count;
-            }
-          }
-          ctx.lineTo(xP(pt.t), yP(cumulativeCount));
-        }
-
-        // Close the path
-        ctx.lineTo(xP(tMax), yP(0));
-        ctx.closePath();
-
-        ctx.fillStyle = color;
-        ctx.fill();
-      }
-
-      // Draw axes
-      ctx.strokeStyle = '#64748b';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      ctx.moveTo(pad.left, pad.top);
-      ctx.lineTo(pad.left, pad.top + ch);
-      ctx.lineTo(pad.left + cw, pad.top + ch);
-      ctx.stroke();
-
-      // Draw Y-axis labels
-      ctx.fillStyle = '#64748b';
-      ctx.font = '10px ui-monospace, monospace';
-      ctx.textAlign = 'right';
-      ctx.textBaseline = 'middle';
-      for (var n = 0; n <= 4; n++) {
-        var v = Math.round(maxCount * (1 - n / 4));
-        ctx.fillText(v.toString(), pad.left - 8, pad.top + (ch * n / 4));
-      }
-
-      // Draw X-axis labels (time)
-      ctx.textAlign = 'center';
-      ctx.textBaseline = 'top';
-      var timeLabels = 5;
-      for (var m = 0; m < timeLabels; m++) {
-        var t = tMin + (tRange * m / (timeLabels - 1));
-        var x = pad.left + (cw * m / (timeLabels - 1));
-        var date = new Date(t * 1000);
-        var label = date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
-        ctx.fillText(label, x, pad.top + ch + 8);
-      }
-    },
-
-    getBucketColor(index) {
-      return bucketColors[index % bucketColors.length];
-    },
-
-    formatBound(bound) {
-      if (bound >= 1) return bound.toFixed(0);
-      if (bound >= 0.01) return bound.toFixed(2);
-      return bound.toFixed(3);
+    refresh() {
+      var canvas = this.$el.querySelector('canvas');
+      if (!canvas || !this.name) return;
+      var self = this;
+      unitHistory([this.name], canvas).then(function (h) {
+        var series = (h && h[self.name]) || {};
+        drawHistogram(canvas, series.points || [], series.histogram_bounds || [], effectiveDuration(canvas));
+      }).catch(function () {});
     }
   };
+}
+
+// drawHistogram renders one histogram metric's stacked bucket-area chart onto
+// its canvas. bounds order matches the per-point histogram_buckets index
+// layout (server-normalized).
+function drawHistogram(canvas, points, bounds, duration) {
+  if (!canvas || !points.length) return;
+
+  var ctx = canvas.getContext('2d');
+  var rect = canvas.getBoundingClientRect();
+  var W = rect.width, H = rect.height;
+
+  // Handle high-DPI displays
+  var dpr = window.devicePixelRatio || 1;
+  canvas.width = W * dpr;
+  canvas.height = H * dpr;
+  ctx.scale(dpr, dpr);
+
+  var pad = { top: 15, right: 20, bottom: 30, left: 45 };
+  var cw = W - pad.left - pad.right;
+  var ch = H - pad.top - pad.bottom;
+
+  // Clear canvas
+  ctx.clearRect(0, 0, W, H);
+
+  // Find time range. A single-timestamp series (fresh process / sparse
+  // traffic) has a zero-width x domain, which no tRange alone can widen
+  // (t - tMin stays 0 for every vertex); anchor the domain at
+  // [tMax - durSec, tMax] instead, so the point sits at the right edge
+  // and the polygon and axis labels share one full-width domain.
+  var tMin = Infinity, tMax = -Infinity;
+  points.forEach(p => {
+    tMin = Math.min(tMin, p.t);
+    tMax = Math.max(tMax, p.t);
+  });
+  var dm = /^(\d+)([mhdw])$/.exec(duration || '');
+  var durSec = dm ? dm[1] * { m: 60, h: 3600, d: 86400, w: 604800 }[dm[2]] : 0;
+  if (duration === 'custom' && tfStartSec) durSec = Math.max(1, Math.floor(Date.now() / 1000) - tfStartSec);
+  if (tMax === tMin) {
+    tMin = tMax - (durSec || 1);
+  }
+  var tRange = tMax - tMin;
+
+  // Find max bucket count across all buckets for Y-axis scaling
+  var maxCount = 0;
+  points.forEach(p => {
+    if (p.histogram_buckets) {
+      p.histogram_buckets.forEach(b => {
+        maxCount = Math.max(maxCount, b.count);
+      });
+    }
+  });
+  if (maxCount === 0) maxCount = 1;
+
+  // Helper functions
+  function xP(t) { return pad.left + ((t - tMin) / tRange) * cw; }
+  function yP(v) { return pad.top + ch - (v / maxCount) * ch; }
+
+  // Draw stacked area chart for each bucket
+  var numBuckets = bounds.length;
+  for (var bucketIdx = 0; bucketIdx < numBuckets; bucketIdx++) {
+    var color = bucketColors[bucketIdx % bucketColors.length];
+
+    ctx.beginPath();
+    ctx.moveTo(xP(tMin), yP(0));
+
+    // Build the stacked area
+    for (const pt of points) {
+      if (!pt.histogram_buckets || !pt.histogram_buckets[bucketIdx]) continue;
+      var cumulativeCount = 0;
+
+      // Sum counts for this bucket and all below it
+      for (var i = 0; i <= bucketIdx; i++) {
+        if (pt.histogram_buckets[i]) {
+          cumulativeCount += pt.histogram_buckets[i].count;
+        }
+      }
+      ctx.lineTo(xP(pt.t), yP(cumulativeCount));
+    }
+
+    // Close the path
+    ctx.lineTo(xP(tMax), yP(0));
+    ctx.closePath();
+
+    ctx.fillStyle = color;
+    ctx.fill();
+  }
+
+  // Draw axes
+  ctx.strokeStyle = '#64748b';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(pad.left, pad.top);
+  ctx.lineTo(pad.left, pad.top + ch);
+  ctx.lineTo(pad.left + cw, pad.top + ch);
+  ctx.stroke();
+
+  // Draw Y-axis labels
+  ctx.fillStyle = '#64748b';
+  ctx.font = '10px ui-monospace, monospace';
+  ctx.textAlign = 'right';
+  ctx.textBaseline = 'middle';
+  for (var n = 0; n <= 4; n++) {
+    var v = Math.round(maxCount * (1 - n / 4));
+    ctx.fillText(v.toString(), pad.left - 8, pad.top + (ch * n / 4));
+  }
+
+  // Draw X-axis labels (time)
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'top';
+  var timeLabels = 5;
+  for (var m = 0; m < timeLabels; m++) {
+    var t = tMin + (tRange * m / (timeLabels - 1));
+    var x = pad.left + (cw * m / (timeLabels - 1));
+    var date = new Date(t * 1000);
+    var label = date.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: false });
+    ctx.fillText(label, x, pad.top + ch + 8);
+  }
 }

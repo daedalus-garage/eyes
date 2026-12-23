@@ -14,10 +14,14 @@ import (
 )
 
 // Well-known fixed-block ids placeable in DashboardSection.Items. A block
-// moves as a whole between sections; per-card rearrangement stays inside a
-// block (existing reorder), and pinning remains the per-card escape hatch
-// into user sections. Pinned panels are not blocks: they join sections by
-// their panel id.
+// moves as a whole between sections. Blocks that are containers for a fixed,
+// well-known set of content (all-metrics, hooks, internals) render as one
+// unit; the three chart composites (runtime-health, histogram,
+// endpoint-latency) are legacy groupings: on read/render they expand into
+// their individual chart units (see expandSections), so every chart is
+// placed, moved, and sized on its own — chart clustering happens through
+// sections, never through a composite block. Pinned panels are not blocks:
+// they join sections by their panel id.
 const (
 	BlockRuntimeHealth = "runtime-health"
 	BlockHistogram     = "histogram"
@@ -35,6 +39,263 @@ var wellKnownBlocks = map[string]bool{
 	BlockAllMetrics:    true,
 	BlockEndpoints:     true,
 	BlockInternals:     true,
+}
+
+// Chart-unit ids: individually placeable charts. The runtime and internals
+// units are fixed sets; histogram and endpoint units are prefixed with the
+// metric name resp. endpoint key they render, so one vocabulary covers every
+// future histogram metric and endpoint without a registry of its own.
+const (
+	UnitRTMemory     = "rt-memory"
+	UnitRTCPU        = "rt-cpu"
+	UnitRTGoroutines = "rt-goroutines"
+	UnitHistPrefix   = "hist:"
+	UnitEPPrefix     = "ep:"
+
+	UnitIntSeries    = "int-series"
+	UnitIntDropped   = "int-dropped"
+	UnitIntCap       = "int-cap"
+	UnitIntCardTable = "int-table"
+)
+
+// runtimeUnitIDs is the fixed runtime-chart unit set, in render order.
+var runtimeUnitIDs = []string{UnitRTMemory, UnitRTCPU, UnitRTGoroutines}
+
+// fixedUnitIDs is the lookup set behind unitIDKind for the fixed-set units
+// (runtime + internals); their kind is the id itself.
+var fixedUnitIDs = map[string]bool{
+	UnitRTMemory:     true,
+	UnitRTCPU:        true,
+	UnitRTGoroutines: true,
+	UnitIntSeries:    true,
+	UnitIntDropped:   true,
+	UnitIntCap:       true,
+	UnitIntCardTable: true,
+}
+
+// internalUnitIDs is the fixed internals unit set, in render order: the
+// three cardinality stat tiles plus the per-metric cardinality table.
+var internalUnitIDs = []string{UnitIntSeries, UnitIntDropped, UnitIntCap, UnitIntCardTable}
+
+// unitDefaultSizes are the spans a unit renders with when its section item
+// carries no explicit size. They mirror the pre-units layouts: the memory
+// chart kept its full row, CPU and goroutines shared it, histograms render
+// at the bars-card span, endpoints at the default cell; the internals stat
+// tiles shared a row of three with the table below them full width.
+// Defaults are soft: a per-item size in the document always wins.
+var unitDefaultSizes = map[string]string{
+	UnitRTMemory:     "12x4",
+	UnitRTCPU:        "6x4",
+	UnitRTGoroutines: "6x4",
+	UnitIntSeries:    "4x2",
+	UnitIntDropped:   "4x2",
+	UnitIntCap:       "4x2",
+	UnitIntCardTable: "12x4",
+}
+
+// unitIDKind classifies a section item id that names a chart unit: a
+// fixed-set unit id (returned as the kind), "hist" (histogram metric unit),
+// or "ep" (endpoint unit). Empty for everything else (blocks, panel ids).
+func unitIDKind(id string) string {
+	switch {
+	case fixedUnitIDs[id]:
+		return id
+	case strings.HasPrefix(id, UnitHistPrefix) && len(id) > len(UnitHistPrefix):
+		return "hist"
+	case strings.HasPrefix(id, UnitEPPrefix) && len(id) > len(UnitEPPrefix):
+		return "ep"
+	}
+	return ""
+}
+
+// isCompositeBlock reports whether the block id is a legacy chart grouping
+// that expands into chart units on read/render.
+func isCompositeBlock(id string) bool {
+	return id == BlockRuntimeHealth || id == BlockHistogram || id == BlockEndpoints || id == BlockInternals
+}
+
+// epUnitID builds the endpoint unit id for a latency snapshot: "ep:" plus the
+// method and path separated by one space (paths are normalized templates and
+// do not carry spaces; the separator is still split on first-space when
+// parsed back).
+func epUnitID(s EndpointLatencySnapshot) string {
+	return UnitEPPrefix + s.Method + " " + s.Path
+}
+
+// parseEPUnitID splits an endpoint unit id back into method and path. ok is
+// false for a malformed id (no method/path separator).
+func parseEPUnitID(id string) (method, path string, ok bool) {
+	rest := strings.TrimPrefix(id, UnitEPPrefix)
+	i := strings.Index(rest, " ")
+	if i <= 0 || i == len(rest)-1 {
+		return "", "", false
+	}
+	return rest[:i], rest[i+1:], true
+}
+
+// expandSections rewrites the layout's legacy chart composites into their
+// individual chart units, in place, and — when appendMissing is set — adds
+// units that exist on the server but are placed nowhere (a histogram metric
+// registered after the layout was saved, an endpoint seen since). Appending
+// lands the new units at the end of the last band that already shows a unit
+// of the same family; a family placed nowhere is left alone (deliberate
+// removal stays removed). Composites expand even when appendMissing is off,
+// so embeds and saved layouts render the same unit list; their own item size
+// is dropped (it sized the whole group, which no longer exists).
+//
+// Expansion is idempotent: an already-expanded document passes through
+// unchanged. It runs on every render and GET projection, so clients always
+// see — and persist back — the unit list, migrating legacy documents on the
+// first layout edit.
+func (r *Registry) expandSections(secs []DashboardSection, appendMissing bool) []DashboardSection {
+	compositeUnits := r.compositeUnits()
+	out := expandComposites(secs, compositeUnits)
+	if appendMissing {
+		out = appendMissingUnits(out, compositeUnits)
+	}
+	return out
+}
+
+// compositeUnits resolves the unit lists the three chart composites expand
+// into, in availability and display order: the fixed runtime set, one unit
+// per histogram metric (snapshot order), one per tracked endpoint ordered by
+// the legacy endpoint order (the arrangement saved before units existed).
+func (r *Registry) compositeUnits() map[string][]DashboardSectionItem {
+	histUnits := make([]DashboardSectionItem, 0)
+	for _, s := range r.Snapshots() {
+		if s.Type == "histogram" {
+			histUnits = append(histUnits, DashboardSectionItem{ID: UnitHistPrefix + s.Name})
+		}
+	}
+	eps := r.EndpointLatency()
+	r.dashMu.Lock()
+	epOrder := append([]string(nil), r.dash.Order.Endpoints...)
+	r.dashMu.Unlock()
+	if len(epOrder) > 0 {
+		eps = sortEndpointsByOrder(eps, epOrder)
+	}
+	epUnits := make([]DashboardSectionItem, 0, len(eps))
+	for _, s := range eps {
+		epUnits = append(epUnits, DashboardSectionItem{ID: epUnitID(s)})
+	}
+	intUnits := make([]DashboardSectionItem, 0, len(internalUnitIDs))
+	for _, id := range internalUnitIDs {
+		intUnits = append(intUnits, DashboardSectionItem{ID: id})
+	}
+	rtUnits := make([]DashboardSectionItem, 0, len(runtimeUnitIDs))
+	for _, id := range runtimeUnitIDs {
+		rtUnits = append(rtUnits, DashboardSectionItem{ID: id})
+	}
+	return map[string][]DashboardSectionItem{
+		BlockRuntimeHealth: rtUnits,
+		BlockHistogram:     histUnits,
+		BlockEndpoints:     epUnits,
+		BlockInternals:     intUnits,
+	}
+}
+
+// sortEndpointsByOrder stably orders endpoint snapshots by their position in
+// the saved endpoint order; endpoints the order does not name keep their
+// relative order at the end.
+func sortEndpointsByOrder(eps []EndpointLatencySnapshot, order []string) []EndpointLatencySnapshot {
+	idx := func(s EndpointLatencySnapshot) int {
+		key := s.Method + " " + s.Path
+		for i, k := range order {
+			if k == key {
+				return i
+			}
+		}
+		return len(order)
+	}
+	sorted := append([]EndpointLatencySnapshot(nil), eps...)
+	sort.SliceStable(sorted, func(i, j int) bool { return idx(sorted[i]) < idx(sorted[j]) })
+	return sorted
+}
+
+// expandComposites is expansion pass 1: every composite item is replaced by
+// its units in place, deduped against units already placed explicitly (a
+// hand-edited document may reference both). Non-composite items pass through.
+func expandComposites(secs []DashboardSection, compositeUnits map[string][]DashboardSectionItem) []DashboardSection {
+	placed := map[string]bool{}
+	out := make([]DashboardSection, len(secs))
+	for i, s := range secs {
+		items := make([]DashboardSectionItem, 0, len(s.Items))
+		for _, item := range s.Items {
+			if units, ok := compositeUnits[item.ID]; ok {
+				items = appendUnitsNew(items, units, placed)
+				continue
+			}
+			if unitIDKind(item.ID) != "" {
+				placed[item.ID] = true
+			}
+			items = append(items, item)
+		}
+		out[i] = DashboardSection{ID: s.ID, Name: s.Name, Items: items, Parent: s.Parent, Timeframe: s.Timeframe}
+	}
+	return out
+}
+
+// appendUnitsNew appends the units not yet placed, marking each as it goes.
+func appendUnitsNew(items []DashboardSectionItem, units []DashboardSectionItem, placed map[string]bool) []DashboardSectionItem {
+	for _, u := range units {
+		if placed[u.ID] {
+			continue
+		}
+		placed[u.ID] = true
+		items = append(items, u)
+	}
+	return items
+}
+
+// appendMissingUnits is expansion pass 2: units that exist but are placed
+// nowhere join the end of the last band that already shows a unit of their
+// family (runtime, hist, ep); a family placed nowhere is left alone.
+func appendMissingUnits(secs []DashboardSection, compositeUnits map[string][]DashboardSectionItem) []DashboardSection {
+	families := []struct {
+		kind  string
+		units []DashboardSectionItem
+	}{
+		{UnitRTMemory, compositeUnits[BlockRuntimeHealth]},
+		{"hist", compositeUnits[BlockHistogram]},
+		{"ep", compositeUnits[BlockEndpoints]},
+		{UnitIntSeries, compositeUnits[BlockInternals]},
+	}
+	placed := placedUnitSet(secs)
+	for _, fam := range families {
+		last := lastFamilySection(secs, fam.kind)
+		if last < 0 {
+			continue
+		}
+		secs[last].Items = appendUnitsNew(secs[last].Items, fam.units, placed)
+	}
+	return secs
+}
+
+// placedUnitSet collects the unit ids already placed across the layout.
+func placedUnitSet(secs []DashboardSection) map[string]bool {
+	placed := map[string]bool{}
+	for _, s := range secs {
+		for _, item := range s.Items {
+			if unitIDKind(item.ID) != "" {
+				placed[item.ID] = true
+			}
+		}
+	}
+	return placed
+}
+
+// lastFamilySection returns the index of the last band holding a unit of the
+// given kind, or -1 when the family is placed nowhere.
+func lastFamilySection(secs []DashboardSection, kind string) int {
+	last := -1
+	for i, s := range secs {
+		for _, item := range s.Items {
+			if unitIDKind(item.ID) == kind {
+				last = i
+			}
+		}
+	}
+	return last
 }
 
 // DashboardConfig is the versioned dashboard layout document: pinned panels,
@@ -79,10 +340,10 @@ type DashboardConfig struct {
 // band. The list itself stays flat: every section is still addressed,
 // validated, and persisted by its single id.
 type DashboardSection struct {
-	ID     string               `json:"id"`
-	Name   string               `json:"name,omitempty"`
+	ID     string                 `json:"id"`
+	Name   string                 `json:"name,omitempty"`
 	Items  []DashboardSectionItem `json:"items,omitempty"`
-	Parent string               `json:"parent,omitempty"`
+	Parent string                 `json:"parent,omitempty"`
 	// Timeframe overrides the global chart window for the charts in this
 	// band; nested bands inherit the nearest ancestor's override. Empty =
 	// follow the global value.
@@ -97,8 +358,8 @@ type DashboardSection struct {
 // Size is validated against the chart-grid vocabulary on PUT; unset means
 // the chart's default span.
 type DashboardSectionItem struct {
-	ID    string `json:"id"`
-	Size  string `json:"size,omitempty"`
+	ID   string `json:"id"`
+	Size string `json:"size,omitempty"`
 }
 
 // UnmarshalJSON accepts both the legacy bare-string form and the object
@@ -204,7 +465,7 @@ func sizeVocabList() string {
 
 // panelWidths / panelHeights return the canonical axis values as string
 // slices, for rendering the size dropdowns from a single source of truth.
-func panelWidths() []string { return panelAxis([]int{2, 4, 6, 8, 10, 12}) }
+func panelWidths() []string  { return panelAxis([]int{2, 4, 6, 8, 10, 12}) }
 func panelHeights() []string { return panelAxis([]int{2, 4, 6, 8, 10, 12}) }
 
 func panelAxis(vals []int) []string {
@@ -265,9 +526,10 @@ func defaultDashboardConfig() *DashboardConfig {
 }
 
 // defaultDashboardSections is the built-in layout — exactly the dashboard as
-// it was before sections existed. The my-charts band holds the pinned panels
-// (its Items stay empty until panels are pinned into it); every other band
-// wraps one fixed block.
+// it was before sections existed, expressed through the composite ids that
+// read-time expansion (expandSections) turns into individual chart units.
+// The my-charts band holds the pinned panels (its Items stay empty until
+// panels are pinned into it); every other band wraps one fixed block.
 func defaultDashboardSections() []DashboardSection {
 	return []DashboardSection{
 		{ID: BlockRuntimeHealth, Name: "Runtime Health", Items: []DashboardSectionItem{{ID: BlockRuntimeHealth}}},
@@ -339,7 +601,7 @@ func panelDefs(panels []DashboardPanel) (map[string]bool, error) {
 			return nil, fmt.Errorf("duplicate panel metric %q", p.Metric)
 		}
 		panelMetrics[p.Metric] = true
-		if wellKnownBlocks[p.ID] {
+		if wellKnownBlocks[p.ID] || unitIDKind(p.ID) != "" {
 			return nil, fmt.Errorf("panel id %q conflicts with a reserved block id", p.ID)
 		}
 	}
@@ -347,33 +609,47 @@ func panelDefs(panels []DashboardPanel) (map[string]bool, error) {
 }
 
 // validateSectionItems checks one band's items: non-empty ids, in-vocabulary
-// sizes, each well-known block id used at most once tree-wide, and panel
-// references resolvable and unrepeated within the band.
+// sizes, each well-known block id and chart unit used at most once tree-wide,
+// and panel references resolvable and unrepeated within the band. Chart-unit
+// ids (runtime charts, hist:<metric>, ep:<method> <path>) are accepted
+// syntax-only: the metrics and endpoints they name fluctuate with traffic, so
+// existence is a render-time concern (buildSectionViews drops unavailable
+// units), never a validation error.
 func validateSectionItems(s DashboardSection, panelIDs, seenBlock map[string]bool) error {
 	seenPanel := make(map[string]bool, len(s.Items))
 	for _, item := range s.Items {
-		id := item.ID
-		if id == "" {
-			return fmt.Errorf("section %q has an empty item", s.ID)
+		if err := validateSectionItem(s.ID, item, panelIDs, seenBlock, seenPanel); err != nil {
+			return err
 		}
-		if item.Size != "" && !validPanelSizes[item.Size] {
-			return fmt.Errorf("section %q item %q has an out-of-vocabulary size %q (allowed: %s)", s.ID, id, item.Size, sizeVocabList())
-		}
-		if wellKnownBlocks[id] {
-			if seenBlock[id] {
-				return fmt.Errorf("block %q appears in more than one place", id)
-			}
-			seenBlock[id] = true
-			continue
-		}
-		if !panelIDs[id] {
-			return fmt.Errorf("section %q references unknown panel %q", s.ID, id)
-		}
-		if seenPanel[id] {
-			return fmt.Errorf("panel %q appears twice in section %q", id, s.ID)
-		}
-		seenPanel[id] = true
 	}
+	return nil
+}
+
+// validateSectionItem checks one band item: non-empty id, in-vocabulary size,
+// block and chart-unit ids used at most once tree-wide (seenBlock), panel
+// references resolvable and unrepeated within the band (seenPanel).
+func validateSectionItem(sectionID string, item DashboardSectionItem, panelIDs, seenBlock, seenPanel map[string]bool) error {
+	id := item.ID
+	if id == "" {
+		return fmt.Errorf("section %q has an empty item", sectionID)
+	}
+	if item.Size != "" && !validPanelSizes[item.Size] {
+		return fmt.Errorf("section %q item %q has an out-of-vocabulary size %q (allowed: %s)", sectionID, id, item.Size, sizeVocabList())
+	}
+	if wellKnownBlocks[id] || unitIDKind(id) != "" {
+		if seenBlock[id] {
+			return fmt.Errorf("item %q appears in more than one place", id)
+		}
+		seenBlock[id] = true
+		return nil
+	}
+	if !panelIDs[id] {
+		return fmt.Errorf("section %q references unknown panel %q", sectionID, id)
+	}
+	if seenPanel[id] {
+		return fmt.Errorf("panel %q appears twice in section %q", id, sectionID)
+	}
+	seenPanel[id] = true
 	return nil
 }
 
@@ -531,7 +807,19 @@ func (r *Registry) loadDashboardConfig() *DashboardConfig {
 	// Heal panel sizes onto the chart-grid vocabulary: legacy sm/md/lg map
 	// to their nearest span, unknown values fall back to the default. The
 	// file keeps the authored names, so a rollback to an older golens still
-	// reads them.
+	// reads them. card_sizes heals the same way — a dead size would render a
+	// class no stylesheet knows.
+	healGridSpans(&d)
+	r.dashSaved = true
+	return &d
+}
+
+// healGridSpans maps a loaded document's panel and card sizes onto the
+// canonical grid vocabulary in memory: legacy sm/md/lg read as the spans they
+// rendered, unknown values drop (a dead size would render a class no
+// stylesheet knows). The file keeps the authored names, so a rollback to an
+// older golens still reads them.
+func healGridSpans(d *DashboardConfig) {
 	for i := range d.Panels {
 		if s, ok := gridSize(d.Panels[i].Size); ok {
 			d.Panels[i].Size = s
@@ -539,8 +827,13 @@ func (r *Registry) loadDashboardConfig() *DashboardConfig {
 			d.Panels[i].Size = ""
 		}
 	}
-	r.dashSaved = true
-	return &d
+	for metric, size := range d.CardSizes {
+		if s, ok := gridSize(size); ok && s != "" {
+			d.CardSizes[metric] = s
+		} else {
+			delete(d.CardSizes, metric)
+		}
+	}
 }
 
 // readDashboardConfig fetches the raw document bytes from the active store:
@@ -665,12 +958,14 @@ func (r *Registry) dashboardConfigHandler() http.HandlerFunc {
 // dashboardConfigGet serves GET: the stored document with the effective
 // section list projected onto a copy — the stored document stays pristine
 // until a PUT, but clients always see the layout rendering uses
-// (preset-seeded while unsaved).
+// (preset-seeded while unsaved, legacy composites expanded into their chart
+// units).
 func (r *Registry) dashboardConfigGet(w http.ResponseWriter) {
 	r.dashMu.Lock()
 	d := *r.dash
 	d.Sections = r.effectiveSections(r.dash)
 	r.dashMu.Unlock()
+	d.Sections = r.expandSections(d.Sections, true)
 	writeJSON(w, &d)
 }
 

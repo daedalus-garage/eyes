@@ -30,6 +30,7 @@ import (
 
 func main() {
 	useMailer := flag.Bool("mailer", false, "enable log email notifier")
+	addr := flag.String("addr", ":8080", "listen address")
 	flag.Parse()
 
 	cfg := golens.DefaultConfig()
@@ -67,9 +68,9 @@ func main() {
 
 	// Wrap the whole Gin engine with the GoLens RED middleware. This is the
 	// single entry point that records request count, errors, and duration.
-	srv := &http.Server{Addr: ":8080", Handler: registry.Middleware(r)}
+	srv := &http.Server{Addr: *addr, Handler: registry.Middleware(r)}
 	go func() {
-		log.Println("GoLens (gin) listening on :8080 (dashboard at /metrics)")
+		log.Println("GoLens (gin) listening on " + *addr + " (dashboard at /metrics)")
 		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}

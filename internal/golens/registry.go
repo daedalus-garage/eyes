@@ -338,10 +338,13 @@ func (r *Registry) Record(name string, value float64, labels ...Label) {
 
 // Start launches background ingestion + aggregation + export. The provided
 // context is stored on the Registry and governs graceful shutdown: cancelling
-// it triggers a final flush and stops all goroutines. Start is idempotent.
+// it triggers a final flush and stops all goroutines. Start is idempotent:
+// repeated calls are no-ops, so the context is stored exactly once — before
+// the loop goroutine spawns, which gives its later reads a happens-before
+// edge (writing it on every call raced with the running loop's r.ctx reads).
 func (r *Registry) Start(ctx context.Context) error {
-	r.ctx = ctx
 	if r.started.CompareAndSwap(false, true) {
+		r.ctx = ctx
 		// Capture baseline goroutine count before starting any background goroutines
 		r.GoroutineBaseline = runtime.NumGoroutine()
 		go r.loop()

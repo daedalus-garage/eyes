@@ -523,6 +523,8 @@ func (r *Registry) metricsPageHandler() http.Handler {
 
 // metricsDataHandler returns either a full JSON snapshot (for HTMX fragments
 // or programmatic clients) or an HTML fragment depending on Accept header.
+// format=cards serves the UI card projection as JSON: the dashboard's poller
+// patches card values from it in place (no grid HTML swap per poll).
 func (r *Registry) metricsDataHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		name := req.URL.Query().Get("metric")
@@ -532,6 +534,10 @@ func (r *Registry) metricsDataHandler() http.Handler {
 				return
 			}
 			http.NotFound(w, req)
+			return
+		}
+		if req.URL.Query().Get("format") == "cards" {
+			writeJSON(w, buildCardsOpts(r.Snapshots(), r.cardOptions()))
 			return
 		}
 		if wantsJSON(req) {
@@ -615,16 +621,22 @@ func historyDuration(w http.ResponseWriter, q url.Values) (time.Duration, bool) 
 	return d, true
 }
 
-// hooksDataHandler returns hook metrics as HTML fragment for HTMX
+// hooksDataHandler returns hook metrics as JSON (raw or the card projection
+// for the in-place poller) or an HTML fragment for HTMX.
 func (r *Registry) hooksDataHandler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		cards := func() []metricCard { return buildHookCards(r.Snapshots(), r.cardOptions().CardSizes) }
+		if req.URL.Query().Get("format") == "cards" {
+			writeJSON(w, cards())
+			return
+		}
 		if wantsJSON(req) {
-			writeJSON(w, buildHookCards(r.Snapshots(), r.cardOptions().CardSizes))
+			writeJSON(w, cards())
 			return
 		}
 		// HTMX HTML fragment
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		_ = chartsTpl.Execute(w, buildHookCards(r.Snapshots(), r.cardOptions().CardSizes))
+		_ = chartsTpl.Execute(w, cards())
 	})
 }
 
@@ -763,38 +775,40 @@ func (r *Registry) alertTemplatesHandler() http.HandlerFunc {
 
 // metricCard is the UI-facing projection of a MetricSnapshot. It carries
 // pre-formatted strings, the effective body view, and semantic style tokens so
-// the templates stay logic-free.
+// the templates stay logic-free. The JSON tags are the stable contract for the
+// ?format=cards poll: the dashboard patches card DOM from this payload in
+// place instead of swapping grid HTML (see pollCards in dashboard.js).
 type metricCard struct {
-	Snapshot     MetricSnapshot
-	Badge        string // COUNTER / GAUGE / HISTOGRAM
-	BadgeTone    string // badge tone token: counter / gauge / histogram / unknown
-	View         string // body view: http / bars / gauge / number
-	Size         string // chart-grid span "WxH" (e.g. "8x4": 8 of 12 columns, 4 row units); "" default cell
-	DisplayValue string // formatted numeric value
-	Unit         string // value unit label
-	Bars         []histBar
-	HTTPColumns  []httpColumn // for the HTTP status card
-	HTTPView     string       // status card column set: breakdown / totals
+	Snapshot     MetricSnapshot `json:"snapshot"`
+	Badge        string         `json:"badge"`         // COUNTER / GAUGE / HISTOGRAM
+	BadgeTone    string         `json:"badge_tone"`    // badge tone token: counter / gauge / histogram / unknown
+	View         string         `json:"view"`          // body view: http / bars / gauge / number
+	Size         string         `json:"size"`          // chart-grid span "WxH" (e.g. "8x4": 8 of 12 columns, 4 row units); "" default cell
+	DisplayValue string         `json:"display_value"` // formatted numeric value
+	Unit         string         `json:"unit"`          // value unit label
+	Bars         []histBar      `json:"bars,omitempty"`
+	HTTPColumns  []httpColumn   `json:"http_columns,omitempty"` // for the HTTP status card
+	HTTPView     string         `json:"http_view"`              // status card column set: breakdown / totals
 	// Gauge-specific fields
-	NeedlePct int     // 0..100 needle position for gauges
-	NeedleDeg float64 // -90..+90 SVG rotation matching NeedlePct across the dial arc
-	MinValue  float64 // minimum value for gauge scale
-	MaxValue  float64 // maximum value for gauge scale
+	NeedlePct int     `json:"needle_pct"` // 0..100 needle position for gauges
+	NeedleDeg float64 `json:"needle_deg"` // -90..+90 SVG rotation matching NeedlePct across the dial arc
+	MinValue  float64 `json:"min_value"`  // minimum value for gauge scale
+	MaxValue  float64 `json:"max_value"`  // maximum value for gauge scale
 }
 
 type histBar struct {
-	HeightPct int    // 0..100 relative to the busiest bucket
-	Label     string // tooltip text, e.g. "≤0.005s: 50"
-	Axis      string // axis label, e.g. "0.005" or "+Inf"
-	Zero      bool   // empty bucket: rendered as a 1px hollow tick, not a bar
+	HeightPct int    `json:"height_pct"` // 0..100 relative to the busiest bucket
+	Label     string `json:"label"`      // tooltip text, e.g. "≤0.005s: 50"
+	Axis      string `json:"axis"`       // axis label, e.g. "0.005" or "+Inf"
+	Zero      bool   `json:"zero"`       // empty bucket: rendered as a 1px hollow tick, not a bar
 }
 
 type httpColumn struct {
-	Label        string // e.g., "2xx", "3xx", "4xx", "5xx", "total"
-	Value        float64
-	DisplayValue string // formatted value
-	HeightPct    int    // 0..100 relative to total
-	Tone         string // column tone token: s2xx / s3xx / s4xx / s5xx / total / errors
+	Label        string  `json:"label"`         // e.g., "2xx", "3xx", "4xx", "5xx", "total"
+	Value        float64 `json:"value"`         //
+	DisplayValue string  `json:"display_value"` // formatted value
+	HeightPct    int     `json:"height_pct"`    // 0..100 relative to total
+	Tone         string  `json:"tone"`          // column tone token: s2xx / s3xx / s4xx / s5xx / total / errors
 }
 
 // cardOptions carries the persisted dashboard customization into the card
@@ -1387,6 +1401,12 @@ const dashboardSrc = `<!DOCTYPE html>
       {{range $tf := $.Data.Timeframes}}<option value="{{$tf}}"{{if eq $tf $secTf}} selected{{end}}>{{$tf}}</option>{{end}}
     </select>
     <span class="sec-rule"></span>
+    {{if not $.Data.Embed}}
+    <!-- Edit-mode delete: removing a band removes its items with it; a band
+         holding items asks first. Sits left of the collapse chevron and must
+         not trip the header's collapse click target. -->
+    <button type="button" class="sec-del edit-only" title="Delete section (and its items)" aria-label="Delete section {{.Name}}" onclick="deleteSection(event, this)">&#215;</button>
+    {{end}}
     <svg class="sec-chev" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>
   </div>
   {{if not $.Data.Embed}}
@@ -1732,12 +1752,10 @@ const dashboardSrc = `<!DOCTYPE html>
 {{end}}
 
 {{define "block-hooks"}}
-<!-- Hooks: webhook and lifecycle hook metrics -->
+<!-- Hooks: webhook and lifecycle hook metrics. Values refresh via the JSON
+     card poller (pollCards); HTMX swaps run only for structural edits. -->
 <div x-data="hooksSection()">
-  <div id="hooks"
-       hx-get="/metrics/hooks"
-       hx-trigger="every {{$.PollMs}}ms [!document.body.dataset.paused && !document.body.dataset.hidden]"
-       hx-swap="innerHTML">
+  <div id="hooks">
     {{template "cards" $.HookCards}}
   </div>
 </div>
@@ -1745,10 +1763,7 @@ const dashboardSrc = `<!DOCTYPE html>
 
 {{define "block-all-metrics"}}
 <div>
-  <div id="charts"
-       hx-get="/metrics/data"
-       hx-trigger="every {{$.PollMs}}ms [!document.body.dataset.paused && !document.body.dataset.hidden]"
-       hx-swap="innerHTML">
+  <div id="charts">
     {{template "cards" $.Cards}}
   </div>
 </div>

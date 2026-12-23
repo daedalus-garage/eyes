@@ -572,6 +572,7 @@ function ensureSectionDom(id, name) {
     '<span class="sec-name"></span>' +
     '<select class="sec-tf" title="Section timeframe" aria-label="Timeframe" onchange="setSectionTimeframe(this)">' + tfHtml + '</select>' +
     '<span class="sec-rule"></span>' +
+    '<button type="button" class="sec-del edit-only" title="Delete section (and its items)" aria-label="Delete section" onclick="deleteSection(event, this)">&#215;</button>' +
     '<svg class="sec-chev" viewBox="0 0 20 20" fill="currentColor" aria-hidden="true"><path fill-rule="evenodd" d="M14.77 12.79a.75.75 0 01-1.06-.02L10 8.832 6.29 12.77a.75.75 0 11-1.08-1.04l4.25-4.5a.75.75 0 011.08 0l4.25 4.5a.75.75 0 01.02 1.06z" clip-rule="evenodd"/></svg>' +
     '</div>' +
     '<div class="sec-rename edit-only"><input type="text" class="input sec-rename-input" placeholder="section name (optional)" maxlength="200" aria-label="Section name" onchange="renameSection(this)"></div>' +
@@ -996,6 +997,41 @@ function renameSection(input) {
   persistSectionsFromDOM();
 }
 
+// deleteSection removes a band (the × beside the collapse chevron, edit mode
+// only). A band holding items asks first — deleting it deletes the items with
+// it: the DOM is authoritative, so removing the node and re-persisting drops
+// the band and its subtree from the saved layout. Preset bands come back via
+// Reset layout / a fresh layout, same as any other layout edit.
+function deleteSection(ev, btn) {
+  ev.stopPropagation(); // the header is a collapse click target
+  var sec = btn.closest('[data-section]');
+  if (!sec) return;
+  var id = sec.getAttribute('data-section');
+  var name = sec.getAttribute('data-name') || id;
+  var items = sectionItemsIn(sec);
+  if (items.length && !window.confirm('Delete section "' + name + '" and its ' + items.length + ' item' + (items.length > 1 ? 's' : '') + '?')) return;
+  // Drop the band and its nested child bands from the saved doc BEFORE the
+  // DOM walk: persistSectionsFromDOM carries forward saved bands absent from
+  // the DOM (server-availability protection) and would resurrect the deleted
+  // subtree otherwise.
+  const removed = new Set([id]);
+  let grew = true;
+  while (grew) {
+    grew = false;
+    (dashCfg.sections || []).forEach(function (s) {
+      if (s.parent && removed.has(s.parent) && !removed.has(s.id)) { removed.add(s.id); grew = true; }
+    });
+  }
+  dashCfg.sections = (dashCfg.sections || []).filter(function (s) { return !removed.has(s.id); });
+  delete secCollapsed[id];
+  try { localStorage.setItem('golens.collapsed', JSON.stringify(secCollapsed)); } catch (e) {}
+  sec.remove();
+  persistSectionsFromDOM();
+  // The walk above early-returns when the DOM already matches dashCfg (our
+  // filter just applied that change), so persist the deletion explicitly.
+  persistDash();
+}
+
 // setMetricSize records one span for a metric everywhere its chart renders:
 // the card_sizes map (All Metrics / Hooks cards) and every pinned panel's
 // config (My Charts slots). One metric, one size — the two stores are kept
@@ -1301,7 +1337,7 @@ function drawLineCharts() {
     fetchJSON('/metrics/history?name=' + encodeURIComponent(g.name) + '&' + g.qs)
       .then(function (s) {
         var points = (s && s.points) || [];
-        g.canvases.forEach(function (c) { drawChart(c, [{ points: points }], {}); });
+        g.canvases.forEach(function (c) { drawChart(c, [{ name: g.name, points: points }], {}); });
       })
       .catch(function () {})
       .then(function () { delete lineInflight[k]; });
@@ -1371,6 +1407,115 @@ function initMetricsDnD() {
 // After each HTMX swap: restore custom order, reapply search filter, refresh
 // pins, and repopulate the swapped-in cards' size dropdowns.
 document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); applyFilter(); renderPinned(); applyHookOrder(); populateCardSizes(); });
+
+// --- card data polling ----------------------------------------------------------
+// The card grids no longer swap HTML on every poll: pollCards fetches the
+// server's card projection (?format=cards) and patches each card's value
+// bearing nodes in place — display value, gauge needle + scale, histogram
+// bars, HTTP columns. A full HTMX swap runs only when the card set itself
+// changed (a metric appeared or vanished), so hover tooltips, canvas charts,
+// and scroll position survive ordinary refreshes. Structural edits (pin,
+// reorder, chart type) keep their explicit htmx.ajax swaps.
+
+function patchCard(el, c) {
+  var v = el.querySelector('.metric-value');
+  if (v && v.textContent !== c.display_value) v.textContent = c.display_value;
+  // gauge dial: needle angle, value-row "/ max", scale end labels, aria
+  var needle = el.querySelector('.gauge-needle');
+  if (needle && needle.getAttribute('transform') !== 'rotate(' + c.needle_deg + ' 50 50)') {
+    needle.setAttribute('transform', 'rotate(' + c.needle_deg + ' 50 50)');
+  }
+  if (needle) {
+    var of = el.querySelector('.gauge-scale-of');
+    var maxStr = String(c.max_value);
+    if (of && of.textContent !== '/ ' + maxStr) of.textContent = '/ ' + maxStr;
+    var scaleRow = el.querySelectorAll('.gauge-scale-row span');
+    if (scaleRow.length === 2 && scaleRow[1].textContent !== maxStr) scaleRow[1].textContent = maxStr;
+    var svg = needle.closest('svg[role="img"]');
+    if (svg) {
+      var label = svg.getAttribute('aria-label') || '';
+      var parts = label.split(' on a scale from ');
+      if (parts.length === 2) {
+        var want = parts[0] + ' on a scale from ' + c.min_value + ' to ' + c.max_value;
+        if (label !== want) svg.setAttribute('aria-label', want);
+      }
+    }
+  }
+  // histogram bars: height + tooltip per bucket, in template order
+  var bars = el.querySelectorAll('.bar-chart .bar');
+  if (c.bars && c.bars.length && bars.length === c.bars.length) {
+    c.bars.forEach(function (b, i) {
+      var bar = bars[i];
+      var zero = b.height_pct === 0;
+      var wantClass = 'bar ' + (zero ? 'bar-zero' : 'bar-histogram');
+      if (bar.getAttribute('class') !== wantClass) bar.setAttribute('class', wantClass);
+      if (!zero && bar.style.height !== b.height_pct + '%') bar.style.height = b.height_pct + '%';
+      var tip = bar.querySelector('.bar-tip');
+      if (tip && tip.textContent !== b.label) tip.textContent = b.label;
+    });
+    var stats = el.querySelectorAll('.bar-stats span > span');
+    if (stats.length === 3) {
+      var snap = c.snapshot || {};
+      var want = [String(snap.count || 0), fmtFloatClient(snap.sum || 0) + 's', fmtFloatClient(snap.avg || 0) + 's'];
+      ['count', 'sum', 'avg'].forEach(function (k, i) { if (stats[i].textContent !== want[i]) stats[i].textContent = want[i]; });
+    }
+  }
+  // http status columns
+  var cols = el.querySelectorAll('.http-chart .http-col');
+  if (c.http_columns && c.http_columns.length && cols.length === c.http_columns.length) {
+    c.http_columns.forEach(function (col, i) {
+      var node = cols[i];
+      var bar = node.querySelector('.http-col-bar');
+      var val = node.querySelector('.http-col-value');
+      if (bar && bar.style.height !== col.height_pct + '%') bar.style.height = col.height_pct + '%';
+      if (val && val.textContent !== col.display_value) val.textContent = col.display_value;
+    });
+  }
+}
+
+// fmtFloatClient mirrors the server's fmt float template helper (whole numbers
+// render bare, otherwise two decimals) for the patched bar stats.
+function fmtFloatClient(v) {
+  if (v === Math.trunc(v)) return String(v);
+  return v.toFixed(2);
+}
+
+function pollCards() {
+  if (document.hidden || document.body.dataset.paused) return;
+  const apply = function (url, containerId) {
+    return fetchJSON(url).then(function (cards) {
+      if (!Array.isArray(cards)) return {};
+      const container = document.getElementById(containerId);
+      if (!container) return {};
+      const domNames = Array.from(container.querySelectorAll('[data-metric]')).map(function (el) { return el.getAttribute('data-metric'); }).sort().join(',');
+      const jsonNames = cards.map(function (c) { return c.snapshot && c.snapshot.name; }).sort().join(',');
+      if (domNames !== jsonNames) {
+        // card set changed: only a structural swap renders new/removed cards
+        if (window.htmx) htmx.ajax('GET', url.split('?')[0], '#' + containerId);
+        return {};
+      }
+      const byName = {};
+      cards.forEach(function (c) { if (c.snapshot) byName[c.snapshot.name] = c; });
+      return byName;
+    }).catch(function () { return {}; });
+  };
+  Promise.all([apply('/metrics/data?format=cards', 'charts'), apply('/metrics/hooks?format=cards', 'hooks')]).then(function (results) {
+    const byName = Object.assign({}, results[0], results[1]);
+    const names = Object.keys(byName);
+    if (!names.length) return;
+    // patch every card carrying the metric anywhere on the page: the two
+    // grids and pinned clones in layout sections (which the old HTML poll
+    // never refreshed at all)
+    let patched = 0;
+    document.querySelectorAll('[data-metric]').forEach(function (el) {
+      const c = byName[el.getAttribute('data-metric')];
+      if (c) { patchCard(el, c); patched++; }
+    });
+    if (patched) document.body.dispatchEvent(new CustomEvent('golens-poll'));
+  });
+}
+setInterval(pollCards, POLL_MS);
+pollCards();
 
 // --- per-chart-unit components -------------------------------------------------
 // The composite chart blocks (runtime health, histogram time-series, endpoint
@@ -1660,6 +1805,13 @@ setInterval(pollAlertStatus, POLL_MS);
     ring.setAttribute('stroke', ok ? '#34d399' : '#ef4444');
     pollAlertStatus(); // refresh the status dot/pill on the same poll tick
   });
+  // The JSON card poller doesn't travel through HTMX; reset the ring and the
+  // status dot on its ticks too.
+  document.body.addEventListener('golens-poll', function () {
+    start = performance.now();
+    ring.setAttribute('stroke', '#34d399');
+    pollAlertStatus();
+  });
 })();
 
 // --- shared canvas line chart -------------------------------------------------
@@ -1686,6 +1838,8 @@ function drawChart(canvasId, series, opts) {
     ctx.font = '11px ui-monospace, monospace';
     ctx.textAlign = 'center';
     ctx.fillText('no data yet', W / 2, H / 2);
+    canvas._chartState = null;
+    canvas._chartRedraw = function () { drawChart(canvas, series, opts); };
     return;
   }
 
@@ -1773,7 +1927,114 @@ function drawChart(canvasId, series, opts) {
     ctx.arc(xPos(last.t), yPos(last.v), 3, 0, Math.PI * 2);
     ctx.fill();
   });
+
+  // Render state for the hover tooltip (see drawChartHover): re-attached on
+  // every redraw, so htmx swaps that recreate the canvas stay covered.
+  canvas._chartState = { series: series, xPos: xPos, yPos: yPos, pad: pad, W: W, H: H, fmt: opts.fmtY || null };
+  if (!canvas._chartRedraw || canvas._chartRedraw._base) {
+    var baseRedraw = function () { drawChart(canvas, series, opts); };
+    baseRedraw._base = true;
+    canvas._chartRedraw = baseRedraw;
+  }
 }
+
+// --- line chart hover ----------------------------------------------------------
+// Hovering a chart shows what each line is (series name) and its value under
+// the cursor, with a marker dot and a timestamp row. One delegated listener
+// pair on document serves every chart canvas on the page, including ones htmx
+// swaps in later — no per-canvas wiring to forget.
+
+function clearChartHover(c) {
+  if (c._chartRedraw) c._chartRedraw();
+}
+
+function drawChartHover(c, mx, my) {
+  var st = c._chartState;
+  if (!st) return;
+  clearChartHover(c);
+  var ctx = c.getContext('2d');
+  var colors = ['#34d399', '#38bdf8', '#f59e0b', '#f472b6'];
+  var rows = [], hoverT = null;
+  st.series.forEach(function (s, si) {
+    var pts = s.points;
+    if (!pts.length) return;
+    // nearest sample to the cursor's x
+    var best = pts[0], bd = Infinity;
+    pts.forEach(function (p) {
+      var d = Math.abs(st.xPos(p.t) - mx);
+      if (d < bd) { bd = d; best = p; }
+    });
+    var x = st.xPos(best.t), y = st.yPos(best.v);
+    var color = colors[si % colors.length];
+    ctx.fillStyle = color;
+    ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
+    ctx.strokeStyle = '#0f172a'; ctx.lineWidth = 1; ctx.stroke();
+    rows.push({ color: color, name: s.name || ('series ' + (si + 1)), value: (st.fmt || fmtCount)(best.v) });
+    if (hoverT === null) hoverT = best.t;
+  });
+  if (!rows.length) return;
+  var d = new Date(hoverT * 1000);
+  rows.unshift({
+    name: d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0') + ':' + d.getSeconds().toString().padStart(2, '0'),
+    value: '', time: true
+  });
+
+  // tooltip box: swatch + name left, value right-aligned
+  ctx.font = '11px ui-monospace, monospace';
+  var pad = 6, sw = 8, gap = 6, lineH = 15;
+  var wMax = 0;
+  rows.forEach(function (r) {
+    r.nw = ctx.measureText(r.name).width;
+    r.vw = r.value ? ctx.measureText(r.value).width : 0;
+    wMax = Math.max(wMax, r.nw + (r.vw ? gap + r.vw : 0));
+  });
+  var bw = Math.ceil(wMax) + pad * 2 + (rows.some(r => !r.time) ? sw + gap : 0);
+  var bh = rows.length * lineH + pad * 2;
+  var bx = mx + 14;
+  if (bx + bw > st.W) bx = Math.max(0, mx - bw - 14);
+  var by = my - bh - 10;
+  if (by < 0) by = Math.min(my + 14, st.H - bh);
+  ctx.fillStyle = 'rgba(15, 23, 42, 0.95)';
+  ctx.strokeStyle = '#334155';
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  if (ctx.roundRect) ctx.roundRect(bx, by, bw, bh, 4); else ctx.rect(bx, by, bw, bh);
+  ctx.fill(); ctx.stroke();
+
+  ctx.textAlign = 'left';
+  rows.forEach(function (r, i) {
+    var ty = by + pad + i * lineH + 9;
+    var tx = bx + pad;
+    if (!r.time) {
+      ctx.fillStyle = r.color;
+      ctx.fillRect(tx, ty - 7, sw, sw);
+      tx += sw + gap;
+    }
+    ctx.fillStyle = r.time ? '#64748b' : '#94a3b8';
+    ctx.fillText(r.name, tx, ty);
+    if (r.value) {
+      ctx.fillStyle = '#e2e8f0';
+      ctx.textAlign = 'right';
+      ctx.fillText(r.value, bx + bw - pad, ty);
+      ctx.textAlign = 'left';
+    }
+  });
+}
+
+document.addEventListener('mousemove', function (e) {
+  var c = e.target;
+  if (!(c instanceof HTMLCanvasElement) || !c._chartState) return;
+  var rect = c.getBoundingClientRect();
+  var mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return;
+  drawChartHover(c, mx, my);
+});
+document.addEventListener('mouseout', function (e) {
+  var c = e.target;
+  if (c instanceof HTMLCanvasElement && c._chartState && (!e.relatedTarget || e.relatedTarget !== c)) {
+    clearChartHover(c);
+  }
+});
 
 // --- runtime chart units --------------------------------------------------------
 
@@ -1814,9 +2075,9 @@ function rtMemoryChart() {
     },
     draw() {
       var memByteSeries = [
-        { points: this.series['go_memstats_sys_bytes'] || [] },
-        { points: this.series['go_memstats_heap_inuse_bytes'] || [] },
-        { points: this.series['go_memstats_alloc_bytes'] || [] }
+        { name: 'go_memstats_sys_bytes', points: this.series['go_memstats_sys_bytes'] || [] },
+        { name: 'go_memstats_heap_inuse_bytes', points: this.series['go_memstats_heap_inuse_bytes'] || [] },
+        { name: 'go_memstats_alloc_bytes', points: this.series['go_memstats_alloc_bytes'] || [] }
       ];
       drawChart('rt-mem', memByteSeries, { fmtY: fmtBytes, padRight: 50 });
       // overlay heap objects on same canvas with right axis
@@ -1854,6 +2115,11 @@ function rtMemoryChart() {
         var v = gMax - (range * i / 4);
         ctx.fillText(fmtCount(v), pad.left + cw + 4, pad.top + (ch * i / 4) + 3);
       }
+      // Hover-clear must restore this card's dashed right-axis overlay too, not
+      // just the base drawChart output.
+      var comp = this;
+      var memCanvas = document.getElementById('rt-mem');
+      if (memCanvas) memCanvas._chartRedraw = function () { comp.draw(); };
     }
   };
 }
@@ -1886,7 +2152,7 @@ function rtCpuChart() {
     draw() {
       var cpuPts = this.series.cpu || [];
       var goroPts = this.series.goro || [];
-      drawChart('rt-cpu', [{ points: cpuPts }], { fmtY: v => v.toFixed(0) + '%', padRight: 40 });
+      drawChart('rt-cpu', [{ name: 'cpu_usage_percent', points: cpuPts }], { fmtY: v => v.toFixed(0) + '%', padRight: 40 });
       // overlay goroutines on same canvas
       if (!goroPts.length) return;
       var cpuCanvas = document.getElementById('rt-cpu');
@@ -1921,6 +2187,9 @@ function rtCpuChart() {
         var cv = cgMax - (crange * n / 4);
         cctx.fillText(Math.round(cv).toString(), cpad.left + ccw + 4, cpad.top + (cch * n / 4) + 3);
       }
+      // Same overlay-restore rule as the memory card.
+      var comp = this;
+      cpuCanvas._chartRedraw = function () { comp.draw(); };
     }
   };
 }
@@ -1940,7 +2209,7 @@ function rtGoroChart() {
       unitHistory(['go_goroutines'], el).then(function (h) {
         var pts = (h && h.go_goroutines && h.go_goroutines.points) || [];
         self.currentGoro = Math.round(lastPoint(pts, self.currentGoro));
-        drawChart(el, [{ points: pts }], { fmtY: v => Math.round(v).toString() });
+        drawChart(el, [{ name: 'go_goroutines', points: pts }], { fmtY: v => Math.round(v).toString() });
       }).catch(function () {});
       fetchJSON('/metrics/data?format=json').then(function (snaps) {
         (snaps || []).forEach(function (s) {

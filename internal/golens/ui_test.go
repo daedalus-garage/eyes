@@ -48,8 +48,14 @@ func TestMountUIRegistersRoutes(t *testing.T) {
 			t.Errorf("dashboard still references external CDN %s", cdn)
 		}
 	}
-	if !strings.Contains(body, "hx-trigger") {
-		t.Error("HTMX polling trigger missing")
+	// Card grids poll JSON (pollCards in dashboard.js) and patch values in
+	// place; the old every-N-ms HTML swap triggers are gone. The shell still
+	// carries the interval for the client poller and keeps the grid targets.
+	if strings.Contains(body, "hx-trigger=\"every") {
+		t.Error("grid HTML polling via hx-trigger should be replaced by the JSON card poller")
+	}
+	if !strings.Contains(body, "pollMs:") || !strings.Contains(body, "5000") {
+		t.Error("client poll interval (GoLensConfig.pollMs) missing")
 	}
 	if !strings.Contains(body, "stat-tile") {
 		t.Error("responsive stat tiles missing")

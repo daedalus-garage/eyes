@@ -726,7 +726,22 @@ html.light .cell-danger { color: #b45309; }
 }
 .sec-head:hover .sec-name { color: var(--text-soft); }
 .sec-chev { width: 0.875rem; height: 0.875rem; flex-shrink: 0; color: var(--text-faint); transition: transform 0.2s ease; }
-/* Chevron points up while expanded (direction of the collapse action), down
+/* Edit-mode section delete (the × left of the collapse chevron). */
+.sec-del {
+  flex-shrink: 0;
+  width: 1.25rem;
+  height: 1.25rem;
+  padding: 0;
+  border: none;
+  background: none;
+  border-radius: 0.25rem;
+  color: var(--text-faint);
+  font-size: 0.875rem;
+  line-height: 1;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+.sec-del:hover { color: #fb7185; background: var(--raised-hover); }/* Chevron points up while expanded (direction of the collapse action), down
    once collapsed. */
 .sec-head.sec-collapsed .sec-chev { transform: rotate(180deg); }
 

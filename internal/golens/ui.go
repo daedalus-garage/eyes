@@ -1906,13 +1906,30 @@ const cardsSrc = `{{define "cards"}}
     <div class="gauge">
       <div class="gauge-dial-box">
         <svg viewBox="0 0 100 50" class="gauge-dial" role="img" aria-label="{{.Snapshot.Name}} gauge: {{.DisplayValue}} on a scale from {{fmt .MinValue}} to {{fmt .MaxValue}}">
-          <path class="gauge-track" d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke-width="8"/>
-          <line class="gauge-needle" x1="50" y1="50" x2="50" y2="10" stroke-width="2" transform="rotate({{.NeedleDeg}} 50 50)" style="transform-origin: 50px 50px;"/>
-          <circle class="gauge-hub" cx="50" cy="50" r="3"/>
+          {{if eq .Snapshot.GaugeDir "red_to_green"}}
+          <!-- higher is better: red at the low end, green at the high end -->
+          <defs>
+            <linearGradient id="gauge-grad-red-to-green" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" stop-color="#f43f5e"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#34d399"/>
+            </linearGradient>
+          </defs>
+          {{else}}
+          <!-- default (green_to_red): utilization semantics — low values safe, high values dangerous -->
+          <defs>
+            <linearGradient id="gauge-grad-green-to-red" x1="0" y1="0" x2="1" y2="0">
+              <stop offset="0" stop-color="#34d399"/><stop offset="0.5" stop-color="#f59e0b"/><stop offset="1" stop-color="#f43f5e"/>
+            </linearGradient>
+          </defs>
+          {{end}}
+          <path class="gauge-track{{if .Snapshot.GaugeDir}} gauge-track-{{.Snapshot.GaugeDir}}{{end}}" d="M 10 50 A 40 40 0 0 1 90 50" fill="none" stroke-width="8"/>
+          <line class="gauge-needle" x1="50" y1="50" x2="50" y2="8" stroke-width="4" stroke-linecap="round" transform="rotate({{.NeedleDeg}} 50 50)"/>
+          <circle class="gauge-hub" cx="50" cy="50" r="4"/>
         </svg>
       </div>
+      <div class="gauge-scale-row" aria-hidden="true"><span>{{fmt .MinValue}}</span><span>{{fmt .MaxValue}}</span></div>
       <div class="gauge-value-row">
         <span class="metric-value">{{.DisplayValue}}</span>
+        <span class="gauge-scale-of">/ {{fmt .MaxValue}}</span>
         {{if .Unit}}<span class="metric-unit">{{.Unit}}</span>{{end}}
       </div>
     </div>

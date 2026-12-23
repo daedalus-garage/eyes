@@ -29,6 +29,27 @@ func (t MetricType) String() string {
 	}
 }
 
+// GaugeDirection orders the gauge arc's gradient. GaugeGreenToRed (the zero
+// value and default, the market standard per Grafana's classic scheme) treats
+// low values as safe and high as dangerous — utilization metrics like CPU,
+// memory, and connection counts. GaugeRedToGreen flips it for metrics where
+// higher is better (scores, success rates).
+type GaugeDirection int
+
+const (
+	GaugeGreenToRed GaugeDirection = iota
+	GaugeRedToGreen
+)
+
+func (d GaugeDirection) String() string {
+	switch d {
+	case GaugeRedToGreen:
+		return "red_to_green"
+	default:
+		return "green_to_red"
+	}
+}
+
 // ChartType reports the default dashboard chart for a metric kind.
 func (t MetricType) ChartType() string {
 	switch t {
@@ -58,8 +79,9 @@ type Metric struct {
 	Description string
 	Labels      []string
 	value       metricValue
-	gaugeMin    float64 // minimum value for gauge scale (0 = auto)
-	gaugeMax    float64 // maximum value for gauge scale (0 = auto)
+	gaugeMin    float64        // minimum value for gauge scale (0 = auto)
+	gaugeMax    float64        // maximum value for gauge scale (0 = auto)
+	gaugeDir    GaugeDirection // arc gradient order (default GaugeGreenToRed)
 }
 
 // metricValue is the concurrent-safe numeric payload. Counters and gauges use
@@ -165,6 +187,7 @@ func (m *Metric) Snapshot() MetricSnapshot {
 		s.Value = float64(m.value.counter.Load()) / scaleFactor
 	case GaugeType:
 		s.Value = float64(m.value.gauge.Load()) / scaleFactor
+		s.GaugeDir = m.gaugeDir.String()
 	case HistogramType:
 		s.Count = m.value.count.Load()
 		s.Sum = float64(m.value.sum.Load()) / scaleFactor
@@ -217,6 +240,7 @@ type MetricSnapshot struct {
 	UpdatedAt   int64            `json:"updated_at,omitempty"`
 	GaugeMin    float64          `json:"gauge_min,omitempty"` // minimum value for gauge scale
 	GaugeMax    float64          `json:"gauge_max,omitempty"` // maximum value for gauge scale
+	GaugeDir    string           `json:"gauge_dir,omitempty"` // arc gradient: green_to_red (default) | red_to_green
 }
 
 // BucketSnapshot is one histogram bucket.

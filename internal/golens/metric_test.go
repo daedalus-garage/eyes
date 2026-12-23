@@ -66,6 +66,27 @@ func TestGaugeRecordReplaces(t *testing.T) {
 	}
 }
 
+// Gauge direction: the zero value is the market-standard green_to_red, the
+// option flips the snapshot token the UI gradients on, and non-gauges carry
+// no direction at all.
+func TestGaugeDirectionSnapshot(t *testing.T) {
+	if GaugeGreenToRed.String() != "green_to_red" || GaugeRedToGreen.String() != "red_to_green" {
+		t.Fatalf("direction tokens wrong: %q / %q", GaugeGreenToRed, GaugeRedToGreen)
+	}
+	m := newMetric("load", GaugeType, "", nil, nil, 0, 100)
+	if got := m.Snapshot().GaugeDir; got != "green_to_red" {
+		t.Errorf("default GaugeDir = %q, want green_to_red", got)
+	}
+	WithGaugeDirection(GaugeRedToGreen)(m)
+	if got := m.Snapshot().GaugeDir; got != "red_to_green" {
+		t.Errorf("flipped GaugeDir = %q, want red_to_green", got)
+	}
+	c := newMetric("hits", CounterType, "", nil, nil, 0, 0)
+	if got := c.Snapshot().GaugeDir; got != "" {
+		t.Errorf("counter GaugeDir = %q, want empty", got)
+	}
+}
+
 func TestHistogramBuckets(t *testing.T) {
 	bounds := []float64{1, 5, 10}
 	m := newMetric("lat", HistogramType, "", nil, bounds, 0, 0)

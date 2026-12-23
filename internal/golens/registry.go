@@ -253,8 +253,19 @@ func (r *Registry) mustRegister(name string, t MetricType, desc string, labels [
 	r.mu.Unlock()
 }
 
-// Register declares a custom metric. Safe to call before Start.
-func (r *Registry) Register(name string, t MetricType, desc string, labels []string, bounds []float64, gaugeMin, gaugeMax float64) *Metric {
+// GaugeOption customizes a metric at Register time.
+type GaugeOption func(*Metric)
+
+// WithGaugeDirection sets the gauge arc's gradient order: GaugeRedToGreen
+// when higher values are better (scores, success rates). The default,
+// GaugeGreenToRed, suits utilization metrics (CPU, memory, queue depth).
+func WithGaugeDirection(d GaugeDirection) GaugeOption {
+	return func(m *Metric) { m.gaugeDir = d }
+}
+
+// Register declares a custom metric. Safe to call before Start. opts apply
+// after the metric is created (e.g. WithGaugeDirection for gauge gradients).
+func (r *Registry) Register(name string, t MetricType, desc string, labels []string, bounds []float64, gaugeMin, gaugeMax float64, opts ...GaugeOption) *Metric {
 	r.mu.RLock()
 	if existing, ok := r.metrics[name]; ok {
 		r.mu.RUnlock()
@@ -263,6 +274,9 @@ func (r *Registry) Register(name string, t MetricType, desc string, labels []str
 	r.mu.RUnlock()
 
 	m := newMetric(name, t, desc, labels, bounds, gaugeMin, gaugeMax)
+	for _, o := range opts {
+		o(m)
+	}
 	r.mu.Lock()
 	if len(r.metrics) >= r.cfg.MaxMetrics {
 		// Evict least-recently-used to bound cardinality.

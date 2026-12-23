@@ -800,6 +800,56 @@ func TestGaugeCardNeutralTrack(t *testing.T) {
 	}
 }
 
+// The gauge arc carries a gradient whose order follows the metric's gauge
+// direction: the green_to_red default and the red_to_green flip each ship
+// their matching defs and put the direction class on the track. A snapshot
+// without a direction token (a counter forced into the gauge view) falls
+// back to the neutral track with no gradient at all.
+func TestGaugeCardGradientDirection(t *testing.T) {
+	render := func(s MetricSnapshot) string {
+		var buf strings.Builder
+		if err := chartsTpl.Execute(&buf, buildCards([]MetricSnapshot{s})); err != nil {
+			t.Fatalf("render: %v", err)
+		}
+		return buf.String()
+	}
+	body := render(MetricSnapshot{Name: "g", Type: "gauge", Value: 50, GaugeMin: 0, GaugeMax: 100, GaugeDir: "green_to_red"})
+	if !strings.Contains(body, "gauge-track-green_to_red") || !strings.Contains(body, `id="gauge-grad-green-to-red"`) {
+		t.Error("default direction missing green-to-red track class/gradient defs")
+	}
+	body = render(MetricSnapshot{Name: "g", Type: "gauge", Value: 50, GaugeMin: 0, GaugeMax: 100, GaugeDir: "red_to_green"})
+	if !strings.Contains(body, "gauge-track-red_to_green") || !strings.Contains(body, `id="gauge-grad-red-to-green"`) {
+		t.Error("flipped direction missing red-to-green track class/gradient defs")
+	}
+	body = render(MetricSnapshot{Name: "g", Type: "counter", Value: 50})
+	if strings.Contains(body, "gauge-track-") || strings.Contains(body, "gauge-grad") {
+		t.Error("direction-less gauge card renders a gradient; want neutral track")
+	}
+}
+
+// The card anchors the number to its range: the dial's min/max under the arc
+// ends and the value row's "/ max" — "8" must render as "8 / 50" on a
+// 0-50 scale, never as a bare unanchored number.
+func TestGaugeCardScaleContext(t *testing.T) {
+	snaps := []MetricSnapshot{{Name: "g", Type: "gauge", Value: 8, GaugeMin: 0, GaugeMax: 50}}
+	var buf strings.Builder
+	if err := chartsTpl.Execute(&buf, buildCards(snaps)); err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	body := buf.String()
+	if !strings.Contains(body, `class="gauge-scale-row"`) {
+		t.Error("gauge card missing min/max scale row")
+	}
+	for _, want := range []string{">0<", ">50<", "/ 50<"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("gauge card scale context missing %q", want)
+		}
+	}
+	if !strings.Contains(body, `aria-hidden="true"`) {
+		t.Error("gauge scale row should be aria-hidden (the svg aria-label announces the scale)")
+	}
+}
+
 // The status card reads the middleware's fixed per-class child counters
 // (http_requests_total_<class>). The labeled parent carries only the last-seen
 // label set, so it feeds the card only when no children exist yet; the errors

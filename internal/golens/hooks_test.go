@@ -255,3 +255,31 @@ func TestHookBuilderMinMax(t *testing.T) {
 		t.Errorf("GaugeMax = %v, want 90", s.GaugeMax)
 	}
 }
+
+// Direction flows from the fluent builder to the snapshot token the UI
+// gradients on; the default (no Direction call) is green_to_red.
+func TestHookBuilderDirection(t *testing.T) {
+	r, cleanup := startTestRegistry(t)
+	defer cleanup()
+
+	mw := r.On("score_gauge").
+		Type(GaugeType).
+		Min(0).
+		Max(100).
+		Direction(GaugeRedToGreen).
+		Extract(func(req *http.Request) (float64, []Label) {
+			return 75, nil
+		})
+
+	h := mw(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) { w.WriteHeader(200) }))
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("GET", "/x", nil))
+	waitForDrain(r)
+
+	s, ok := r.Snapshot("score_gauge")
+	if !ok {
+		t.Fatal("score_gauge not registered")
+	}
+	if s.GaugeDir != "red_to_green" {
+		t.Errorf("GaugeDir = %q, want red_to_green", s.GaugeDir)
+	}
+}

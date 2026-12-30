@@ -629,27 +629,9 @@ func (r *Registry) histogramBounds(name string) []float64 {
 func historyPoints(aggs []AggregatedMetric, histogramBounds []float64, agg string) []HistoryPoint {
 	pts := make([]HistoryPoint, 0, len(aggs))
 	for _, a := range aggs {
-		v := a.Sum / float64(a.Count)
-		if a.Count == 0 {
-			v = 0
-		}
-		switch agg {
-		case "sum":
-			v = a.Sum
-		case "min":
-			v = a.Min
-		case "max":
-			v = a.Max
-		case "p95", "p99":
-			q := 0.95
-			if agg == "p99" {
-				q = 0.99
-			}
-			v = windowQuantile(a, q)
-		}
 		pts = append(pts, HistoryPoint{
 			T:                a.WindowEnd.Unix(),
-			V:                v,
+			V:                foldWindow(a, agg),
 			Min:              a.Min,
 			Max:              a.Max,
 			HistogramBuckets: a.HistogramBuckets,
@@ -661,6 +643,32 @@ func historyPoints(aggs []AggregatedMetric, histogramBounds []float64, agg strin
 		}
 	}
 	return pts
+}
+
+// foldWindow folds one aggregated window to a single value per the agg
+// vocabulary: "avg" (the default — Sum/Count), "sum", "min", "max", or a
+// histogram percentile ("p95", "p99", nearest-rank over the window's
+// buckets). Unknown values fall back to the average.
+func foldWindow(a AggregatedMetric, agg string) float64 {
+	v := a.Sum / float64(a.Count)
+	if a.Count == 0 {
+		v = 0
+	}
+	switch agg {
+	case "sum":
+		v = a.Sum
+	case "min":
+		v = a.Min
+	case "max":
+		v = a.Max
+	case "p95", "p99":
+		q := 0.95
+		if agg == "p99" {
+			q = 0.99
+		}
+		v = windowQuantile(a, q)
+	}
+	return v
 }
 
 // windowQuantile computes the nearest-rank quantile of one aggregation window

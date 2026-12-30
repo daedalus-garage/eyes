@@ -785,57 +785,70 @@ func (r *Registry) alertRuleDeleteHandler() http.HandlerFunc {
 // comma list, ?format=csv|json the encoding, ?agg the point aggregation.
 func (r *Registry) metricsExportHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
-		q := req.URL.Query()
-		dur, ok := historyDuration(w, q)
-		if !ok {
-			return
-		}
-		agg := q.Get("agg")
-		if agg != "" && !validAggregations[agg] {
-			http.Error(w, "invalid agg; use avg,sum,min,max,p95,p99", http.StatusBadRequest)
-			return
-		}
-		var names []string
-		for _, n := range strings.Split(q.Get("names"), ",") {
-			if n = strings.TrimSpace(n); n != "" {
-				names = append(names, n)
-			}
-		}
-		if len(names) == 0 {
-			http.Error(w, "missing ?names= parameter", http.StatusBadRequest)
-			return
-		}
-		series := make([]HistorySeries, 0, len(names))
-		for _, n := range names {
-			series = append(series, r.HistoryAgg(n, dur, agg))
-		}
-		if q.Get("format") == "csv" {
-			w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-			w.Header().Set("Content-Disposition", `attachment; filename="golens-export.csv"`)
-			// RFC 4180 quoting; the vocabulary is identifier-like, so fields
-			// carry no quotes in practice but the writer stays general.
-			writeCSV := func(fields []string) {
-				for i, f := range fields {
-					if i > 0 {
-						_, _ = w.Write([]byte(","))
-					}
-					if strings.ContainsAny(f, ",\"\n") {
-						f = `"` + strings.ReplaceAll(f, `"`, `""`) + `"`
-					}
-					_, _ = w.Write([]byte(f))
-				}
-				_, _ = w.Write([]byte("\r\n"))
-			}
-			writeCSV([]string{"metric", "timestamp", "value"})
-			for _, s := range series {
-				for _, p := range s.Points {
-					writeCSV([]string{s.Name, strconv.FormatInt(p.T, 10), strconv.FormatFloat(p.V, 'f', -1, 64)})
-				}
-			}
-			return
-		}
-		writeJSON(w, series)
+		r.metricsExport(w, req)
 	}
+}
+
+// metricsExport implements the /metrics/export query: window + aggregation +
+// name-list validation, then the CSV or JSON encoding.
+func (r *Registry) metricsExport(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	dur, ok := historyDuration(w, q)
+	if !ok {
+		return
+	}
+	agg := q.Get("agg")
+	if agg != "" && !validAggregations[agg] {
+		http.Error(w, "invalid agg; use avg,sum,min,max,p95,p99", http.StatusBadRequest)
+		return
+	}
+	var names []string
+	for _, n := range strings.Split(q.Get("names"), ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		http.Error(w, "missing ?names= parameter", http.StatusBadRequest)
+		return
+	}
+	series := make([]HistorySeries, 0, len(names))
+	for _, n := range names {
+		series = append(series, r.HistoryAgg(n, dur, agg))
+	}
+	if q.Get("format") == "csv" {
+		exportCSV(w, series)
+		return
+	}
+	writeJSON(w, series)
+}
+
+// exportCSV writes the series roll-up as CSV with RFC 4180 quoting.
+func exportCSV(w http.ResponseWriter, series []HistorySeries) {
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="golens-export.csv"`)
+	writeCSVRow(w, []string{"metric", "timestamp", "value"})
+	for _, s := range series {
+		for _, p := range s.Points {
+			writeCSVRow(w, []string{s.Name, strconv.FormatInt(p.T, 10), strconv.FormatFloat(p.V, 'f', -1, 64)})
+		}
+	}
+}
+
+// writeCSVRow writes one RFC 4180 row; fields are quoted only when they carry
+// a delimiter, quote, or newline (the vocabulary is identifier-like, so
+// fields carry no quotes in practice but the writer stays general).
+func writeCSVRow(w http.ResponseWriter, fields []string) {
+	for i, f := range fields {
+		if i > 0 {
+			_, _ = w.Write([]byte(","))
+		}
+		if strings.ContainsAny(f, ",\"\n") {
+			f = `"` + strings.ReplaceAll(f, `"`, `""`) + `"`
+		}
+		_, _ = w.Write([]byte(f))
+	}
+	_, _ = w.Write([]byte("\r\n"))
 }
 
 // alertLogHandler returns the alert firing log as JSON.

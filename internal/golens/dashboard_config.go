@@ -1118,15 +1118,31 @@ func validatePanelPut(p *DashboardPanel, w http.ResponseWriter) bool {
 		writeJSONError(w, "panel metric is required", http.StatusBadRequest)
 		return false
 	}
+	if !validPanelChartTypes[p.ChartType] {
+		writeJSONError(w, "panel chart_type must be one of: line, bars, gauge, big-number", http.StatusBadRequest)
+		return false
+	}
+	if !validatePanelExtras(p, w) {
+		return false
+	}
+	s, ok := gridSize(p.Size)
+	if !ok {
+		writeJSONError(w, "panel size must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
+		return false
+	}
+	p.Size = s
+	return true
+}
+
+// validatePanelExtras validates the multi-metrics vocabulary (entries, unit,
+// scale) and the threshold arithmetic that arrived with the chart-capabilities
+// upgrade.
+func validatePanelExtras(p *DashboardPanel, w http.ResponseWriter) bool {
 	for _, m := range p.Metrics {
 		if m == "" {
 			writeJSONError(w, "panel metrics entries must be non-empty metric names", http.StatusBadRequest)
 			return false
 		}
-	}
-	if !validPanelChartTypes[p.ChartType] {
-		writeJSONError(w, "panel chart_type must be one of: line, bars, gauge, big-number", http.StatusBadRequest)
-		return false
 	}
 	if !validPanelUnits[p.Unit] {
 		writeJSONError(w, "panel unit must be one of: bytes, ms, s, percent, currency, reqs", http.StatusBadRequest)
@@ -1136,16 +1152,22 @@ func validatePanelPut(p *DashboardPanel, w http.ResponseWriter) bool {
 		writeJSONError(w, "panel scale must be linear, log, or empty", http.StatusBadRequest)
 		return false
 	}
-	if p.WarnThreshold < 0 || p.CritThreshold < 0 || (p.WarnThreshold > 0 && p.CritThreshold > 0 && p.CritThreshold < p.WarnThreshold) {
+	if !panelThresholdsValid(p) {
 		writeJSONError(w, "panel crit_threshold must be >= warn_threshold (0 = unset)", http.StatusBadRequest)
 		return false
 	}
-	s, ok := gridSize(p.Size)
-	if !ok {
-		writeJSONError(w, "panel size must be a width×height span (width 2-12 even; height 2-12 even — e.g. 8x4) or a legacy preset (sm, md, lg)", http.StatusBadRequest)
+	return true
+}
+
+// panelThresholdsValid reports whether the warn/crit thresholds are coherent:
+// both non-negative and, when both are set, crit >= warn.
+func panelThresholdsValid(p *DashboardPanel) bool {
+	if p.WarnThreshold < 0 || p.CritThreshold < 0 {
 		return false
 	}
-	p.Size = s
+	if p.WarnThreshold > 0 && p.CritThreshold > 0 && p.CritThreshold < p.WarnThreshold {
+		return false
+	}
 	return true
 }
 

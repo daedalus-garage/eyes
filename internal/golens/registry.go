@@ -577,7 +577,13 @@ func (r *Registry) History(name string, dur time.Duration) HistorySeries {
 
 // HistoryAgg queries storage for a metric's roll-up history over the given
 // duration, folding each aggregation window down to one point with agg:
-// "avg" (default), "sum", "min", "max", "p95", or "p99".
+// "avg" (default), "sum", "min", "max", "p95", or "p99". The aggregator's
+// in-flight window is snapshotted BEFORE the storage query: a partial miss
+// means the window's store has already landed (the flusher flags a window
+// as soon as its store completes, before retiring it), which orders this
+// query after the commit — so the current window always reaches the fold
+// through at least one source; the in-body dedup keeps it to one point
+// where both sources carry it.
 func (r *Registry) HistoryAgg(name string, dur time.Duration, agg string) HistorySeries {
 	ctx := r.ctx
 	if ctx == nil {
@@ -585,14 +591,38 @@ func (r *Registry) HistoryAgg(name string, dur time.Duration, agg string) Histor
 	}
 	from := time.Now().Add(-dur)
 	q := Query{Name: name, From: from, To: time.Now()}
+	// Snapshot the in-flight window BEFORE the storage query: a partial miss
+	// means the flusher has already flagged (stored) this window, which
+	// orders the query below after the commit, so the window reaches the
+	// reader through at least one source. Both serving it (store committed,
+	// flag or delete not yet observed) collapses to one through the dedup
+	// on the stored row's window span.
+	pw, havePartial := r.agg.partial(name)
 	aggs, err := r.storage.Query(ctx, q)
 	if err != nil {
 		return HistorySeries{Name: name}
 	}
-	// Append the aggregator's in-flight window so a freshly started process
-	// or sparse traffic still yields a current point instead of "no data".
-	if pw, ok := r.agg.partial(name); ok {
-		aggs = append(aggs, pw)
+	if havePartial {
+		dup := false
+		for _, a := range aggs {
+			// A metric's windows are sequential: an earlier window of the
+			// same metric ends at or before the current window's start, so
+			// only the in-flight window's own committed row can overlap it
+			// (Name equal, end after its start) — matching it here drops
+			// the copy and keeps the committed one. Anchored on WindowEnd
+			// because backends may truncate start times on the way back
+			// (SQLite reads them at second resolution), which would break
+			// exact timestamp equality; it is exact where timestamps round
+			// trip (memory) and approximate at second resolution for
+			// sub-second windows.
+			if a.Name == pw.Name && a.WindowEnd.After(pw.WindowStart) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			aggs = append(aggs, pw)
+		}
 	}
 	if len(aggs) == 0 {
 		return HistorySeries{Name: name}

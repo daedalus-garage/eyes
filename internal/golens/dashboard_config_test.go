@@ -1393,3 +1393,74 @@ func TestDashboardConfigPutPanelValidationCases(t *testing.T) {
 		})
 	}
 }
+
+// panelThresholdsValid is the threshold arithmetic behind validatePanelPut:
+// both thresholds must be non-negative, and when both are set crit must not
+// undercut warn. Zero means unset, so a warn-only or crit-only panel is
+// coherent whatever the other side carries.
+func TestPanelThresholdsValid(t *testing.T) {
+	tests := []struct {
+		name string
+		warn float64
+		crit float64
+		want bool
+	}{
+		{"both unset", 0, 0, true},
+		{"warn only", 10, 0, true},
+		{"crit only", 0, 90, true},
+		{"crit at warn", 10, 10, true},
+		{"crit above warn", 10, 90, true},
+		{"crit below warn", 10, 5, false},
+		{"negative warn", -1, 0, false},
+		{"negative crit", 0, -1, false},
+		{"both negative", -5, -1, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := panelThresholdsValid(&DashboardPanel{WarnThreshold: tc.warn, CritThreshold: tc.crit})
+			if got != tc.want {
+				t.Errorf("panelThresholdsValid(warn=%v, crit=%v) = %v, want %v", tc.warn, tc.crit, got, tc.want)
+			}
+		})
+	}
+}
+
+// validatePanelExtras checks the chart-capabilities vocabulary on PUT: the
+// series entries must be non-empty, and unit/scale must come from their
+// fixed sets (or stay empty). Each violation names its own 400 message; a
+// valid panel passes.
+func TestValidatePanelExtrasVocabulary(t *testing.T) {
+	valid := DashboardPanel{Metrics: []string{"a", "b"}, Unit: "reqs", Scale: "log"}
+	if ok := validatePanelExtras(&valid, httptest.NewRecorder()); !ok {
+		t.Error("valid extras rejected")
+	}
+
+	tests := []struct {
+		name    string
+		panel   DashboardPanel
+		wantMsg string
+	}{
+		{"empty series entry", DashboardPanel{Metrics: []string{"a", ""}}, "panel metrics entries must be non-empty metric names"},
+		{"unknown unit", DashboardPanel{Unit: "furlongs"}, "panel unit must be one of: bytes, ms, s, percent, currency, reqs"},
+		{"unknown scale", DashboardPanel{Scale: "sqrt"}, "panel scale must be linear, log, or empty"},
+		{"crit below warn", DashboardPanel{WarnThreshold: 10, CritThreshold: 5}, "panel crit_threshold must be >= warn_threshold (0 = unset)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			if validatePanelExtras(&tc.panel, rec) {
+				t.Fatalf("invalid panel accepted: %+v", tc.panel)
+			}
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("error body is not valid JSON: %q", rec.Body.String())
+			}
+			if body["error"] != tc.wantMsg {
+				t.Errorf("error = %q, want %q", body["error"], tc.wantMsg)
+			}
+		})
+	}
+}

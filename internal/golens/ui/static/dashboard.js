@@ -1037,7 +1037,7 @@ function showAllSeries(panelName) {
   try { all = JSON.parse(sessionStorage.getItem('golens.hidden-series') || '{}'); } catch (e) {}
   delete all[panelName];
   try { sessionStorage.setItem('golens.hidden-series', JSON.stringify(all)); } catch (e) {}
-  var slot = document.querySelector('.pin-slot[data-pin-id="' + cssEsc(panelName) + '"]');
+  var slot = document.querySelector('.pin-slot[data-pin="' + cssEsc(panelName) + '"]');
   if (slot) slot.querySelectorAll('.legend-item.legend-off').forEach(function (el) { el.classList.remove('legend-off'); });
   redrawPanelCharts(panelName);
 }
@@ -1045,7 +1045,7 @@ function showAllSeries(panelName) {
 // redrawPanelCharts re-runs the panel's chart draw with its current series
 // visibility applied.
 function redrawPanelCharts(panelName) {
-  var slot = document.querySelector('.pin-slot[data-pin-id="' + cssEsc(panelName) + '"]');
+  var slot = document.querySelector('.pin-slot[data-pin="' + cssEsc(panelName) + '"]');
   if (!slot) return;
   slot.querySelectorAll('canvas[data-history]').forEach(function (c) {
     var n = c.getAttribute('data-history');

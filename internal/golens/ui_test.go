@@ -12,6 +12,69 @@ import (
 	"time"
 )
 
+// writeCSVRow is the RFC 4180 row writer behind /metrics/export's CSV body.
+// Only fields carrying a delimiter, quote, or newline are quoted (the export
+// vocabulary is identifier-like, so quoting never fires in practice, but the
+// writer stays general); embedded quotes double per RFC 4180 §2.7; rows end
+// in CRLF. Encoding headers belong to exportCSV, pinned by
+// TestExportCSVEnvelope.
+func TestWriteCSVRowQuoting(t *testing.T) {
+	r := httptest.NewRecorder()
+	writeCSVRow(r, []string{`a,b`, `say "hi"`, "line1\nline2", "plain"})
+	if got, want := r.Body.String(), "\"a,b\",\"say \"\"hi\"\"\",\"line1\nline2\",plain\r\n"; got != want {
+		t.Errorf("row = %q, want %q", got, want)
+	}
+}
+
+// exportCSV writes the CSV envelope — headers, content type, download
+// disposition — and one row per series point in series order.
+func TestExportCSVEnvelope(t *testing.T) {
+	r := httptest.NewRecorder()
+	exportCSV(r, []HistorySeries{
+		{Name: "first", Points: []HistoryPoint{{T: 100, V: 0.5}, {T: 200, V: 2.25}}},
+		{Name: "second"},
+	})
+	lines := strings.Split(strings.TrimSuffix(r.Body.String(), "\r\n"), "\r\n")
+	want := []string{
+		"metric,timestamp,value",
+		"first,100,0.5",
+		"first,200,2.25",
+	}
+	if len(lines) != len(want) {
+		t.Fatalf("csv rows = %q, want %d rows (header + one per point, empty series contributes none)", lines, len(want))
+	}
+	for i, w := range want {
+		if lines[i] != w {
+			t.Errorf("csv line[%d] = %q, want %q", i, lines[i], w)
+		}
+	}
+	if ct := r.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Errorf("content-type = %q, want text/csv", ct)
+	}
+	if cd := r.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Errorf("content-disposition = %q, want attachment", cd)
+	}
+}
+
+// Unknown names still export: in CSV each point-less series contributes no
+// data rows, so the body is the header alone — named-empty-series
+// preservation is the JSON contract, pinned by
+// TestMetricsExportHandlerFormats' JSON section.
+func TestMetricsExportUnknownNamesYieldEmptySeries(t *testing.T) {
+	r := newTestRegistry(t, DefaultConfig())
+	export := r.metricsExportHandler()
+
+	req := httptest.NewRequest("GET", "/export?names=ghost_a,ghost_b&duration=1h&format=csv", nil)
+	rec := httptest.NewRecorder()
+	export.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("csv unknown names: status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if body := rec.Body.String(); body != "metric,timestamp,value\r\n" {
+		t.Errorf("csv = %q, want the header row alone (one row per point; empty series contribute none)", body)
+	}
+}
+
 func TestMountUIRegistersRoutes(t *testing.T) {
 	r := newTestRegistry(t, DefaultConfig())
 	ctx, cancel := context.WithCancel(context.Background())

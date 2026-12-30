@@ -49,6 +49,7 @@ func (r *Registry) MountUI(mux *http.ServeMux) {
 		writeJSON(w, r.CardinalitySnapshots())
 	}))
 	mux.Handle("/metrics/history", wrap(r.metricsHistoryHandler()))
+	mux.Handle("/metrics/export", wrap(r.metricsExportHandler()))
 	mux.Handle("/metrics/config", wrap(r.dashboardConfigHandler()))
 	mux.Handle("/metrics/static/", wrap(staticHandler.ServeHTTP))
 	mux.Handle("/favicon.ico", wrap(r.faviconHandler))
@@ -476,6 +477,18 @@ func (r *Registry) metricsPageData(snaps []MetricSnapshot, secs []DashboardSecti
 	if err != nil {
 		secsJSON = []byte("[]")
 	}
+	// Annotations: alert firing timestamps per metric, rendered as event
+	// markers over the time-series charts (empty set when alerts are off).
+	annotations := map[string][]annotationView{}
+	if r.alerter != nil {
+		for _, e := range r.AlertLog(200) {
+			annotations[e.Metric] = append(annotations[e.Metric], annotationView{T: e.FiredAt.Unix(), Label: e.RuleName})
+		}
+	}
+	annotationsJSON, err := json.Marshal(annotations)
+	if err != nil {
+		annotationsJSON = []byte("{}")
+	}
 	data := map[string]interface{}{
 		"PollMs":            intervalMs,
 		"PollSec":           intervalMs / 1000,
@@ -493,6 +506,7 @@ func (r *Registry) metricsPageData(snaps []MetricSnapshot, secs []DashboardSecti
 		"HasNotifier":       r.alerter != nil && r.alerter.HasNotifier(),
 		"PanelCols":         panelWidths(),
 		"PanelRows":         panelHeights(),
+		"Annotations":       template.JS(annotationsJSON),
 		"Embed":             embed,
 	}
 	// The section tree carries the page data down the recursion, so the
@@ -573,13 +587,18 @@ func (r *Registry) metricsHistoryHandler() http.HandlerFunc {
 		if !ok {
 			return
 		}
+		agg := q.Get("agg")
+		if agg != "" && !validAggregations[agg] {
+			http.Error(w, "invalid agg; use avg,sum,min,max,p95,p99", http.StatusBadRequest)
+			return
+		}
 		// Batch form: /metrics/history?names=a,b,c returns {name: HistorySeries}
 		// so a panel grid costs one request per refresh.
 		if namesParam := q.Get("names"); namesParam != "" {
 			out := make(map[string]HistorySeries)
 			for _, name := range strings.Split(namesParam, ",") {
 				if name = strings.TrimSpace(name); name != "" {
-					out[name] = r.History(name, dur)
+					out[name] = r.HistoryAgg(name, dur, agg)
 				}
 			}
 			writeJSON(w, out)
@@ -590,9 +609,13 @@ func (r *Registry) metricsHistoryHandler() http.HandlerFunc {
 			http.Error(w, "missing ?name= parameter", http.StatusBadRequest)
 			return
 		}
-		writeJSON(w, r.History(name, dur))
+		writeJSON(w, r.HistoryAgg(name, dur, agg))
 	}
 }
+
+// validAggregations is the ?agg= vocabulary accepted by /metrics/history:
+// each roll-up window folds to one point value accordingly (avg default).
+var validAggregations = map[string]bool{"avg": true, "sum": true, "min": true, "max": true, "p95": true, "p99": true}
 
 // historyDuration resolves the request's chart window: ?start=<unix-seconds>
 // (the custom timeframe's absolute "from") overrides the relative ?duration=
@@ -757,6 +780,77 @@ func (r *Registry) alertRuleDeleteHandler() http.HandlerFunc {
 	}
 }
 
+// metricsExportHandler serves GET /metrics/export: the named metrics' roll-up
+// history over the requested window as CSV or JSON (default). ?names= is the
+// comma list, ?format=csv|json the encoding, ?agg the point aggregation.
+func (r *Registry) metricsExportHandler() http.HandlerFunc {
+	return func(w http.ResponseWriter, req *http.Request) {
+		r.metricsExport(w, req)
+	}
+}
+
+// metricsExport implements the /metrics/export query: window + aggregation +
+// name-list validation, then the CSV or JSON encoding.
+func (r *Registry) metricsExport(w http.ResponseWriter, req *http.Request) {
+	q := req.URL.Query()
+	dur, ok := historyDuration(w, q)
+	if !ok {
+		return
+	}
+	agg := q.Get("agg")
+	if agg != "" && !validAggregations[agg] {
+		http.Error(w, "invalid agg; use avg,sum,min,max,p95,p99", http.StatusBadRequest)
+		return
+	}
+	var names []string
+	for _, n := range strings.Split(q.Get("names"), ",") {
+		if n = strings.TrimSpace(n); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		http.Error(w, "missing ?names= parameter", http.StatusBadRequest)
+		return
+	}
+	series := make([]HistorySeries, 0, len(names))
+	for _, n := range names {
+		series = append(series, r.HistoryAgg(n, dur, agg))
+	}
+	if q.Get("format") == "csv" {
+		exportCSV(w, series)
+		return
+	}
+	writeJSON(w, series)
+}
+
+// exportCSV writes the series roll-up as CSV with RFC 4180 quoting.
+func exportCSV(w http.ResponseWriter, series []HistorySeries) {
+	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="golens-export.csv"`)
+	writeCSVRow(w, []string{"metric", "timestamp", "value"})
+	for _, s := range series {
+		for _, p := range s.Points {
+			writeCSVRow(w, []string{s.Name, strconv.FormatInt(p.T, 10), strconv.FormatFloat(p.V, 'f', -1, 64)})
+		}
+	}
+}
+
+// writeCSVRow writes one RFC 4180 row; fields are quoted only when they carry
+// a delimiter, quote, or newline (the vocabulary is identifier-like, so
+// fields carry no quotes in practice but the writer stays general).
+func writeCSVRow(w http.ResponseWriter, fields []string) {
+	for i, f := range fields {
+		if i > 0 {
+			_, _ = w.Write([]byte(","))
+		}
+		if strings.ContainsAny(f, ",\"\n") {
+			f = `"` + strings.ReplaceAll(f, `"`, `""`) + `"`
+		}
+		_, _ = w.Write([]byte(f))
+	}
+	_, _ = w.Write([]byte("\r\n"))
+}
+
 // alertLogHandler returns the alert firing log as JSON.
 func (r *Registry) alertLogHandler() http.HandlerFunc {
 	return func(w http.ResponseWriter, req *http.Request) {
@@ -801,6 +895,13 @@ type histBar struct {
 	Label     string `json:"label"`      // tooltip text, e.g. "≤0.005s: 50"
 	Axis      string `json:"axis"`       // axis label, e.g. "0.005" or "+Inf"
 	Zero      bool   `json:"zero"`       // empty bucket: rendered as a 1px hollow tick, not a bar
+}
+
+// annotationView is one event marker (an alert firing) rendered as a vertical
+// tick over the time-series charts, keyed by the alert rule's metric name.
+type annotationView struct {
+	T     int64  `json:"t"`     // unix timestamp (seconds)
+	Label string `json:"label"` // rule name, shown as the marker's tooltip
 }
 
 type httpColumn struct {
@@ -1043,10 +1144,28 @@ func isHookMetric(name string) bool {
 	return strings.Contains(lowerName, "hook") || strings.Contains(lowerName, "webhook")
 }
 
-// isHTTPMetric returns true if the metric name suggests it's HTTP request related
+// ownHTTPMetrics is the module's exact HTTP metric-name set: the canonical
+// RED metrics (registry.go registerCanonicalMetrics) plus their fixed
+// per-class children (httpStatusClasses). Membership is exact — a substring
+// match would swallow caller metrics that merely mention request/response
+// (e.g. wings_requests_total) into both the card-grid skip and the HTTP
+// card's totals.
+var ownHTTPMetrics = func() map[string]bool {
+	names := []string{"http_requests_total", "http_request_errors_total", "http_request_duration_seconds"}
+	for _, class := range httpStatusClasses {
+		names = append(names, "http_requests_total_"+class)
+	}
+	m := make(map[string]bool, len(names))
+	for _, n := range names {
+		m[n] = true
+	}
+	return m
+}()
+
+// isHTTPMetric reports whether name is one of the module's own HTTP metrics:
+// exact membership in ownHTTPMetrics, no substring guessing.
 func isHTTPMetric(name string) bool {
-	lowerName := strings.ToLower(name)
-	return strings.Contains(lowerName, "http") || strings.Contains(lowerName, "request") || strings.Contains(lowerName, "response")
+	return ownHTTPMetrics[strings.ToLower(name)]
 }
 
 // httpStatusClasses are the fixed per-class request counters the RED
@@ -1314,7 +1433,7 @@ const dashboardSrc = `<!DOCTYPE html>
 <link rel="stylesheet" href="/metrics/static/styles.css">
 <script src="/metrics/static/htmx.min.js" defer></script>
 <script>
-  window.GoLensConfig = { pollMs: {{.PollMs}}, hasNotifier: {{if .HasNotifier}}true{{else}}false{{end}}, alertsEnabled: {{if .AlertsEnabled}}true{{else}}false{{end}}, sections: {{.SectionsJSON}}, panelCols: {{.PanelCols}}, panelRows: {{.PanelRows}} };
+  window.GoLensConfig = { pollMs: {{.PollMs}}, hasNotifier: {{if .HasNotifier}}true{{else}}false{{end}}, alertsEnabled: {{if .AlertsEnabled}}true{{else}}false{{end}}, sections: {{.SectionsJSON}}, panelCols: {{.PanelCols}}, panelRows: {{.PanelRows}}, annotations: {{.Annotations}} };
 </script>
 <script>
   // Apply the saved theme before paint to avoid a flash of the wrong theme.
@@ -1355,8 +1474,14 @@ const dashboardSrc = `<!DOCTYPE html>
       {{$cur := .Timeframe}}{{if not $cur}}{{$cur = "1h"}}{{end}}{{range .Timeframes}}<option value="{{.}}"{{if eq $cur .}} selected{{end}}>{{.}}</option>{{end}}
     </select>
     <input id="tf-start" type="datetime-local" class="input tf-start" title="Custom start time" aria-label="Custom start time" hidden onchange="setCustomStart(this.value)">
+    <select id="agg-select" class="input tf-select" title="Point aggregation" aria-label="Aggregation" onchange="setAgg(this.value)">
+      <option value="avg">avg</option><option value="sum">sum</option><option value="min">min</option><option value="max">max</option><option value="p95">p95</option><option value="p99">p99</option>
+    </select>
     <label class="pause-toggle">
       <input type="checkbox" class="check" id="pause-check" onchange="setPaused(this.checked)"> pause
+    </label>
+    <label class="pause-toggle">
+      <input type="checkbox" class="check" id="zeroed-toggle" onchange="setZeroedCollapsed(this.checked)"> collapse zeroed
     </label>
     <button onclick="resetLayout()" class="btn edit-only" title="Reset layout: clears pinned charts, ordering, sections, and saved layout">Reset layout</button>
     <button id="edit-toggle" class="btn btn-icon" title="toggle layout editing" aria-pressed="false" onclick="toggleEditMode()">&#9998;</button>

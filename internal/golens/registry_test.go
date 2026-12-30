@@ -501,3 +501,51 @@ func TestHistoryHistogramBounds(t *testing.T) {
 		t.Errorf("histogram bounds len = %d, want %d", len(series.HistogramBounds), len(bounds))
 	}
 }
+
+// foldWindow folds one aggregation window to a single value per the agg
+// vocabulary: avg over the window's samples (the default, also for unknown
+// agg values), the raw sum/min/max, and the nearest-rank histogram
+// percentile for p95/p99.
+func TestFoldWindowAggregations(t *testing.T) {
+	window := AggregatedMetric{
+		Count: 10,
+		Sum:   25,
+		Min:   0.5,
+		Max:   9,
+		// 8 samples ≤2 and 2 in (2,4]: at count 10 both p95 and p99 rank at
+		// ceil(q·10) = 10, past the first bucket's cumulative 8.
+		HistogramBuckets: []HistogramBucket{{UpperBound: 2, Count: 8}, {UpperBound: 4, Count: 2}},
+	}
+
+	tests := []struct {
+		agg  string
+		want float64
+	}{
+		{"", 2.5},        // default: Sum/Count
+		{"avg", 2.5},     // explicit avg
+		{"made_up", 2.5}, // unknown falls back to the average
+		{"sum", 25},
+		{"min", 0.5},
+		{"max", 9},
+	}
+	for _, tc := range tests {
+		if got := foldWindow(window, tc.agg); got != tc.want {
+			t.Errorf("foldWindow(agg=%q) = %v, want %v", tc.agg, got, tc.want)
+		}
+	}
+
+	// Percentiles are nearest-rank over the window's buckets: rank
+	// ceil(q·Count) lands past the first bucket's cumulative 8, folding to
+	// its upper bound.
+	if got := foldWindow(window, "p95"); got != 4 {
+		t.Errorf("foldWindow(p95) = %v, want 4 (nearest-rank over the window's buckets)", got)
+	}
+	if got := foldWindow(window, "p99"); got != 4 {
+		t.Errorf("foldWindow(p99) = %v, want 4 (rank ceil(0.99·10)=10 > bucket-2 cumulative 8)", got)
+	}
+
+	// An empty window (no samples) folds to 0 rather than dividing by zero.
+	if got := foldWindow(AggregatedMetric{}, "avg"); got != 0 {
+		t.Errorf("foldWindow(empty) = %v, want 0", got)
+	}
+}

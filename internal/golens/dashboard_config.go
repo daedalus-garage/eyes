@@ -421,6 +421,16 @@ func (i *DashboardSectionItem) UnmarshalYAML(value *yaml.Node) error {
 type DashboardPanel struct {
 	ID     string `json:"id"`
 	Metric string `json:"metric"`
+	// Metrics adds further series to the panel: one chart drawing every
+	// named metric with a shared legend (Grafana-style multi-target).
+	// Metric stays the primary series for backward compatibility — old
+	// documents, the localStorage fallback, and the pin flow all key on it —
+	// so the effective series list is Metric plus Metrics, deduped.
+	Metrics []string `json:"metrics,omitempty"`
+	// AutoExpire drops the panel automatically once its metric is no longer
+	// registered (evicted, never re-registered after a restart). Default
+	// false: the pin survives, rendering a "no data" state instead.
+	AutoExpire bool `json:"auto_expire,omitempty"`
 	// ChartType overrides the rendered chart: line | bars | gauge |
 	// big-number. Empty = default derived from metric kind.
 	ChartType string `json:"chart_type,omitempty"`
@@ -430,11 +440,39 @@ type DashboardPanel struct {
 	// legacy single-axis presets (sm | md | lg); gridSize maps those onto
 	// their nearest span on read. Empty = the chart's default span.
 	Size string `json:"size,omitempty"`
+	// Unit labels the value and the chart's y axis: bytes | ms | s |
+	// percent | currency | reqs. Empty = no unit formatting.
+	Unit string `json:"unit,omitempty"`
+	// Scale picks the y-axis scale: linear (default) or log.
+	Scale string `json:"scale,omitempty"`
+	// WarnThreshold / CritThreshold draw horizontal reference lines on
+	// time-series charts. 0 = unset (a zero threshold carries no
+	// information this vocabulary can express).
+	WarnThreshold float64 `json:"warn_threshold,omitempty"`
+	CritThreshold float64 `json:"crit_threshold,omitempty"`
+}
+
+// panelMetrics returns the panel's effective series list: Metric (the
+// primary, backward-compatible series) plus Metrics, deduped, empties
+// dropped. The list is never empty for a validated panel.
+func panelMetrics(p DashboardPanel) []string {
+	out := make([]string, 0, 1+len(p.Metrics))
+	seen := map[string]bool{}
+	for _, m := range append([]string{p.Metric}, p.Metrics...) {
+		if m == "" || seen[m] {
+			continue
+		}
+		seen[m] = true
+		out = append(out, m)
+	}
+	return out
 }
 
 // Panel field vocabularies, shared by the PUT validator and the renderer.
 var (
 	validPanelChartTypes = map[string]bool{"": true, "line": true, "bars": true, "gauge": true, "big-number": true}
+	validPanelUnits      = map[string]bool{"": true, "bytes": true, "ms": true, "s": true, "percent": true, "currency": true, "reqs": true}
+	validPanelScales     = map[string]bool{"": true, "linear": true, "log": true}
 	// validPanelSizes is the canonical panel-size vocabulary: the stepped
 	// width×height chart-grid spans accepted on both axes. Even steps
 	// 2–12 on each axis, offered as paired col×row dropdowns; the legacy
@@ -588,19 +626,24 @@ func validateDashboardSections(sections []DashboardSection, panels []DashboardPa
 
 // panelDefs validates the document's panel definitions — duplicate ids,
 // duplicate metrics, and reserved block ids used as panel ids are rejected —
-// and returns the panel-id lookup the section items resolve against.
+// and returns the panel-id lookup the section items resolve against. The
+// metric-uniqueness check covers every series a panel names (Metric and
+// Metrics): the client keys panels on the metric name, so one metric naming
+// two panels would render the same chart twice from two configs.
 func panelDefs(panels []DashboardPanel) (map[string]bool, error) {
 	panelIDs := make(map[string]bool, len(panels))
-	panelMetrics := make(map[string]bool, len(panels))
+	seenMetric := make(map[string]bool, len(panels))
 	for _, p := range panels {
 		if panelIDs[p.ID] {
 			return nil, fmt.Errorf("duplicate panel id %q", p.ID)
 		}
 		panelIDs[p.ID] = true
-		if panelMetrics[p.Metric] {
-			return nil, fmt.Errorf("duplicate panel metric %q", p.Metric)
+		for _, m := range panelMetrics(p) {
+			if seenMetric[m] {
+				return nil, fmt.Errorf("duplicate panel metric %q", m)
+			}
+			seenMetric[m] = true
 		}
-		panelMetrics[p.Metric] = true
 		if wellKnownBlocks[p.ID] || unitIDKind(p.ID) != "" {
 			return nil, fmt.Errorf("panel id %q conflicts with a reserved block id", p.ID)
 		}
@@ -1071,12 +1114,15 @@ func validatePanelPut(p *DashboardPanel, w http.ResponseWriter) bool {
 		writeJSONError(w, "panel id is required", http.StatusBadRequest)
 		return false
 	}
-	if p.Metric == "" {
+	if p.Metric == "" && len(p.Metrics) == 0 {
 		writeJSONError(w, "panel metric is required", http.StatusBadRequest)
 		return false
 	}
 	if !validPanelChartTypes[p.ChartType] {
 		writeJSONError(w, "panel chart_type must be one of: line, bars, gauge, big-number", http.StatusBadRequest)
+		return false
+	}
+	if !validatePanelExtras(p, w) {
 		return false
 	}
 	s, ok := gridSize(p.Size)
@@ -1085,6 +1131,43 @@ func validatePanelPut(p *DashboardPanel, w http.ResponseWriter) bool {
 		return false
 	}
 	p.Size = s
+	return true
+}
+
+// validatePanelExtras validates the multi-metrics vocabulary (entries, unit,
+// scale) and the threshold arithmetic that arrived with the chart-capabilities
+// upgrade.
+func validatePanelExtras(p *DashboardPanel, w http.ResponseWriter) bool {
+	for _, m := range p.Metrics {
+		if m == "" {
+			writeJSONError(w, "panel metrics entries must be non-empty metric names", http.StatusBadRequest)
+			return false
+		}
+	}
+	if !validPanelUnits[p.Unit] {
+		writeJSONError(w, "panel unit must be one of: bytes, ms, s, percent, currency, reqs", http.StatusBadRequest)
+		return false
+	}
+	if !validPanelScales[p.Scale] {
+		writeJSONError(w, "panel scale must be linear, log, or empty", http.StatusBadRequest)
+		return false
+	}
+	if !panelThresholdsValid(p) {
+		writeJSONError(w, "panel crit_threshold must be >= warn_threshold (0 = unset)", http.StatusBadRequest)
+		return false
+	}
+	return true
+}
+
+// panelThresholdsValid reports whether the warn/crit thresholds are coherent:
+// both non-negative and, when both are set, crit >= warn.
+func panelThresholdsValid(p *DashboardPanel) bool {
+	if p.WarnThreshold < 0 || p.CritThreshold < 0 {
+		return false
+	}
+	if p.WarnThreshold > 0 && p.CritThreshold > 0 && p.CritThreshold < p.WarnThreshold {
+		return false
+	}
 	return true
 }
 
@@ -1103,6 +1186,11 @@ func normalizeDashboardPut(d *DashboardConfig) {
 	}
 	if d.Panels == nil {
 		d.Panels = []DashboardPanel{}
+	}
+	for i := range d.Panels {
+		if d.Panels[i].Metrics == nil {
+			d.Panels[i].Metrics = []string{}
+		}
 	}
 	if len(d.Sections) == 0 {
 		d.Sections = nil

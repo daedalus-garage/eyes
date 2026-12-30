@@ -122,13 +122,32 @@ function effectiveDuration(el) {
 }
 
 // historyQS maps a timeframe choice onto /metrics/history query params:
-// presets fetch ?duration=, custom fetches ?start= (unix seconds). A custom
-// choice with no stored moment (doc persisted elsewhere, fresh browser)
-// keeps the default window rather than seeding "now" — an empty window tells
-// the user less than the default; picking a moment in the picker activates it.
+// presets fetch ?duration=, custom fetches ?start= (unix seconds); the
+// panel aggregation choice rides along as ?agg=. A custom choice with no
+// stored moment (doc persisted elsewhere, fresh browser) keeps the default
+// window rather than seeding "now" — an empty window tells the user less
+// than the default; picking a moment in the picker activates it.
 function historyQS(tf) {
-  if (tf === 'custom' && tfStartSec) return 'start=' + tfStartSec;
-  return 'duration=' + (tf && tf !== 'custom' ? tf : TF_DEFAULT);
+  var qs = (tf === 'custom' && tfStartSec) ? 'start=' + tfStartSec
+    : 'duration=' + (tf && tf !== 'custom' ? tf : TF_DEFAULT);
+  if (panelAgg && panelAgg !== 'avg') qs += '&agg=' + panelAgg;
+  return qs;
+}
+
+// --- aggregation -----------------------------------------------------------------
+// One dashboard-wide roll-up selector (the header dropdown): each history
+// window folds to one point value accordingly. Client-side view state, kept
+// out of the layout document like the timeframe start moment.
+var panelAgg = localStorage.getItem('golens.agg') || 'avg';
+
+function setAgg(v) {
+  panelAgg = v || 'avg';
+  try { localStorage.setItem('golens.agg', panelAgg); } catch (e) {}
+  // Every history consumer redraws under the new fold: clear each canvas's
+  // zoom (its window was computed for the previous series) and redraw.
+  document.querySelectorAll('canvas[data-history]').forEach(function (c) { c._zoom = null; });
+  drawLineCharts();
+  window.dispatchEvent(new Event('golens-tf'));
 }
 
 // applyTimeframeUI syncs the selector controls with the config document.
@@ -732,9 +751,11 @@ function unplacePanel(id) {
   });
 }
 
-// attrEsc makes a metric name safe inside a double-quoted HTML attribute.
+// attrEsc makes a metric name safe inside a double-quoted HTML attribute
+// (and inside the single-quoted JS strings the inline onclick handlers
+// build, which the &#39; entity also covers).
 function attrEsc(s) {
-  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;');
+  return String(s).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/'/g, '&#39;');
 }
 
 // makeSlot builds a pinned-panel slot: actions row (edit mode only) and the
@@ -758,6 +779,9 @@ function makeSlot(p) {
     PANEL_ROWS.map(function (r) { return '<option value="' + r + '">' + r + '</option>'; }).join('') +
     '</select>' +
     '<button type="button" class="pin-remove" title="remove" aria-label="Remove ' + label + '" onclick="unpinSlot(this)">&times;</button>' +
+    '<select class="pin-size pin-add-series" title="overlay another metric on this panel" aria-label="Add series" onchange="addPanelSeries(this)">' +
+    '<option value="">+ series</option>' +
+    '</select>' +
     '</div>' +
     '<div class="pin-body"></div>';
   if (validPanelSize(p.size)) {
@@ -768,6 +792,52 @@ function makeSlot(p) {
     if (rows) rows.value = p.size.slice(i + 1);
   }
   return slot;
+}
+
+// populateSeriesOptions fills every panel's "+ series" dropdown with the
+// metrics not already on that panel (called after each swap like the other
+// option population passes).
+function populateSeriesOptions() {
+  var names = metricNames();
+  document.querySelectorAll('.pin-slot').forEach(function (slot) {
+    var sel = slot.querySelector('.pin-add-series');
+    if (!sel) return;
+    var panel = dashCfg.panels.find(function (p) { return p.metric === slot.getAttribute('data-pin'); });
+    var have = seriesNamesFor(panel);
+    var opts = '<option value="">+ series</option>';
+    names.forEach(function (n) {
+      if (have.indexOf(n) < 0) opts += '<option value="' + attrEsc(n) + '">' + attrEsc(n) + '</option>';
+    });
+    // Rebuild only on change so an open dropdown is not disturbed mid-poll.
+    if (sel.dataset.sig !== opts) { sel.innerHTML = opts; sel.dataset.sig = opts; sel.value = ''; }
+  });
+}
+
+// addPanelSeries overlays another metric onto a pinned panel (edit mode):
+// one chart, one more legend entry, and the pin-actions select returns to
+// its placeholder.
+function addPanelSeries(sel) {
+  var m = sel.value;
+  sel.value = '';
+  if (!m || !editMode()) return;
+  var slot = sel.closest('.pin-slot');
+  var name = slot ? slot.getAttribute('data-pin') : '';
+  var panel = dashCfg.panels.find(function (p) { return p.metric === name; });
+  if (!panel) return;
+  if (!panel.metrics) panel.metrics = [];
+  if (panel.metrics.indexOf(m) >= 0 || m === panel.metric) return;
+  panel.metrics.push(m);
+  persistDash();
+  renderPinned();
+}
+
+// removePanelSeries drops one overlaid series from a pinned panel.
+function removePanelSeries(name, metric) {
+  var panel = dashCfg.panels.find(function (p) { return p.metric === name; });
+  if (!panel || !panel.metrics) return;
+  panel.metrics = panel.metrics.filter(function (x) { return x !== metric; });
+  persistDash();
+  renderPinned();
 }
 
 // itemKey is a section body child's config item id (block id or panel id),
@@ -854,11 +924,253 @@ function renderPinned() {
     slot.className = 'pin-slot card card-grab ' + pinSizeClass(name);
     var body = slot.querySelector('.pin-body');
     var card = document.querySelector('#charts [data-metric="' + cssEsc(name) + '"]');
-    var html = card ? card.innerHTML : '<div class="pin-missing">metric unavailable</div>';
+    var panel = dashCfg.panels.find(function (p) { return p.metric === name; });
+    if (!card) {
+      // The pinned metric renders no card: unregistered (evicted or absent
+      // after a restart). auto_expire drops the panel; anything else renders
+      // a clean "no data" state — and folds into the zeroed band while the
+      // collapse is on.
+      if (panel && panel.auto_expire) {
+        unpinMetric(name);
+        return;
+      }
+      slot.classList.toggle('pin-zeroed', zeroedCollapsed());
+      if (zeroedCollapsed()) {
+        var zhtml = '<div class="zeroed-inline"><span class="zeroed-tag">zeroed</span>' + attrEsc(name) + '</div>';
+        if (body.dataset.missing !== 'z') { body.innerHTML = zhtml; body.dataset.missing = 'z'; }
+        return;
+      }
+      if (body.dataset.missing !== '1') {
+        body.innerHTML = '<div class="pin-missing">no data</div>';
+        body.dataset.missing = '1';
+      }
+      return;
+    }
+    delete body.dataset.missing;
+    slot.classList.remove('pin-zeroed');
+    var html = card.innerHTML;
+    var seriesNames = seriesNamesFor(panel);
+    if (seriesNames.length > 1) html = html + multiSeriesLegend(name, seriesNames);
+    if (panel && (panel.unit || panel.scale || panel.warn_threshold !== undefined || panel.crit_threshold !== undefined)) {
+      html = '<div class="pin-flags">' +
+        (panel.unit ? '<span class="chip">' + attrEsc(panel.unit) + '</span>' : '') +
+        (panel.scale === 'log' ? '<span class="chip">log</span>' : '') +
+        (panel.warn_threshold !== undefined && panel.warn_threshold !== 0 ? '<span class="chip chip-warn">warn ' + panel.warn_threshold + '</span>' : '') +
+        (panel.crit_threshold !== undefined && panel.crit_threshold !== 0 ? '<span class="chip chip-crit">crit ' + panel.crit_threshold + '</span>' : '') +
+        '</div>' + html;
+    }
+    html = html + panelExportRow();
     if (body.innerHTML !== html) body.innerHTML = html;
+    // Zeroed collapse: a panel whose snapshot exists but never recorded (a
+    // zero counter or idle gauge) folds into the compact band too — the
+    // poll patches it back open when the metric starts moving.
+    if (zeroedCollapsed()) {
+      var snapEl = slot.querySelector('.metric-value');
+      var zeroed = !snapEl || parseFloat(snapEl.textContent) === 0;
+      if (zeroed) {
+        slot.classList.add('pin-zeroed');
+        body.innerHTML = '<div class="zeroed-inline"><span class="zeroed-tag">zeroed</span>' + attrEsc(name) + '</div>';
+        body.dataset.missing = 'z';
+      }
+    }
   });
   refreshSections();
   drawLineCharts();
+}
+
+// zeroedCollapsed reports the zeroed-panel collapse toggle (client-side view
+// state, localStorage only — never persisted into the layout document).
+function zeroedCollapsed() {
+  try { return localStorage.getItem('golens.zeroed') === '1'; } catch (e) { return false; }
+}
+
+function setZeroedCollapsed(on) {
+  try { localStorage.setItem('golens.zeroed', on ? '1' : ''); } catch (e) {}
+  var t = document.getElementById('zeroed-toggle');
+  if (t) t.setAttribute('aria-pressed', on ? 'true' : 'false');
+  renderPinned();
+}
+
+// seriesNamesFor returns a panel's full series list: metric first, then any
+// extra metrics (mirrors the server's panelMetrics dedupe).
+function seriesNamesFor(p) {
+  if (!p) return [];
+  var out = [p.metric];
+  (p.metrics || []).forEach(function (m) { if (m && out.indexOf(m) < 0) out.push(m); });
+  return out;
+}
+
+var LEGEND_COLORS = ['#34d399', '#38bdf8', '#f59e0b', '#f472b6'];
+
+// multiSeriesLegend renders the panel's interactive legend: click toggles the
+// series' visibility across the panel's charts (hidden state lives in the
+// session); dblclick re-shows everything. Edit mode adds a per-item remove ×.
+function multiSeriesLegend(name, seriesNames) {
+  var hidden = hiddenSeries(name);
+  var edit = editMode();
+  return '<div class="series-legend">' + seriesNames.map(function (m, i) {
+    var off = hidden[m] ? ' legend-off' : '';
+    var rm = edit && i > 0
+      ? '<span class="legend-remove" title="remove series from panel" onclick="event.stopPropagation(); removePanelSeries(\'' + attrEsc(name) + '\', \'' + attrEsc(m) + '\')">&times;</span>'
+      : '';
+    return '<span class="legend-item' + off + '" data-series="' + attrEsc(m) + '" title="click: toggle series; double-click: show all" onclick="toggleSeries(this, \'' + attrEsc(name) + '\', \'' + attrEsc(m) + '\')" ondblclick="showAllSeries(\'' + attrEsc(name) + '\')">' +
+      '<span class="legend-swatch" style="background:' + LEGEND_COLORS[i % LEGEND_COLORS.length] + '"></span>' + attrEsc(m) + rm + '</span>';
+  }).join('') + '</div>';
+}
+
+// toggleSeries flips one series' visibility for a panel and redraws its
+// charts with the remaining series.
+function toggleSeries(el, panelName, metricName) {
+  var all = {};
+  try { all = JSON.parse(sessionStorage.getItem('golens.hidden-series') || '{}'); } catch (e) {}
+  var hidden = all[panelName] || {};
+  hidden[metricName] = !hidden[metricName];
+  all[panelName] = hidden;
+  try { sessionStorage.setItem('golens.hidden-series', JSON.stringify(all)); } catch (e) {}
+  el.classList.toggle('legend-off', !!hidden[metricName]);
+  redrawPanelCharts(panelName);
+}
+
+// showAllSeries clears a panel's hidden set and redraws.
+function showAllSeries(panelName) {
+  var all = {};
+  try { all = JSON.parse(sessionStorage.getItem('golens.hidden-series') || '{}'); } catch (e) {}
+  delete all[panelName];
+  try { sessionStorage.setItem('golens.hidden-series', JSON.stringify(all)); } catch (e) {}
+  var slot = document.querySelector('.pin-slot[data-pin="' + cssEsc(panelName) + '"]');
+  if (slot) slot.querySelectorAll('.legend-item.legend-off').forEach(function (el) { el.classList.remove('legend-off'); });
+  redrawPanelCharts(panelName);
+}
+
+// redrawPanelCharts re-runs the panel's chart draw with its current series
+// visibility applied.
+function redrawPanelCharts(panelName) {
+  var slot = document.querySelector('.pin-slot[data-pin="' + cssEsc(panelName) + '"]');
+  if (!slot) return;
+  slot.querySelectorAll('canvas[data-history]').forEach(function (c) {
+    var n = c.getAttribute('data-history');
+    var panel = dashCfg.panels.find(function (p) { return p.metric === panelName; });
+    var names = seriesNamesFor(panel);
+    if (names.length > 1) {
+      fetchJSON('/metrics/history?names=' + encodeURIComponent(names.join(',')) + '&' + historyQS(effectiveDuration(c)))
+        .then(function (batch) { drawPanelSeries(c, panelName, names, batch); })
+        .catch(function () {});
+      return;
+    }
+    fetchJSON('/metrics/history?name=' + encodeURIComponent(n) + '&' + historyQS(effectiveDuration(c)))
+      .then(function (s) {
+        var hidden = hiddenSeries(panelName);
+        var series = [{ name: n, points: (s && s.points) || [] }].filter(function (x) { return !hidden[x.name]; });
+        drawChart(c, series, chartOptsFor(panelName, c));
+      })
+      .catch(function () {});
+  });
+}
+
+// hiddenSeries reads a panel's hidden-series set.
+function hiddenSeries(panelName) {
+  var all = {};
+  try { all = JSON.parse(sessionStorage.getItem('golens.hidden-series') || '{}'); } catch (e) {}
+  return all[panelName] || {};
+}
+
+// chartOptsFor builds a drawChart opts bag from the panel config: the y-axis
+// unit formatter, the log-scale flag, and the warn/crit reference lines.
+function chartOptsFor(panelName, canvas) {
+  var p = dashCfg.panels.find(function (x) { return x.metric === panelName; }) || {};
+  return {
+    fmtY: unitFormatter(p.unit),
+    logScale: p.scale === 'log',
+    thresholds: [p.warn_threshold, p.crit_threshold],
+    annotations: canvas ? canvas._annotations || [] : []
+  };
+}
+
+// unitFormatter maps a panel unit onto a y-axis label formatter (the default
+// falls through to the chart's count formatting).
+function unitFormatter(unit) {
+  switch (unit) {
+    case 'bytes': return fmtBytes;
+    case 'ms': return function (v) { return fmtCount(v) + 'ms'; };
+    case 's': return function (v) { return fmtCount(v) + 's'; };
+    case 'percent': return function (v) { return fmtCount(v) + '%'; };
+    case 'currency': return function (v) { return '$' + fmtCount(v); };
+    case 'reqs': return function (v) { return fmtCount(v) + ' req'; };
+  }
+  return null;
+}
+
+// panelExportRow renders the panel's export menu: CSV/JSON download of the
+// series' history and a PNG snapshot of the chart canvas. The panel name is
+// resolved at click time from the nearest slot, so clones need no re-render.
+function panelExportRow() {
+  var items = ['csv', 'json', 'png'].map(function (f) {
+    return '<button type="button" class="export-item" onclick="exportPanelFrom(this, \'' + f + '\')">' + f + '</button>';
+  }).join('');
+  return '<div class="panel-export">' +
+    '<button type="button" class="export-btn" title="export panel data" onclick="this.nextElementSibling.hidden = !this.nextElementSibling.hidden">export ▾</button>' +
+    '<span class="export-menu" hidden>' + items + '</span>' +
+    '</div>';
+}
+
+// exportPanelFrom resolves the clicked panel's metric from its slot and
+// downloads the requested format.
+function exportPanelFrom(btn, format) {
+  var slot = btn.closest('.pin-slot');
+  exportPanel(slot ? slot.getAttribute('data-pin') : '', format);
+}
+
+// exportPanel downloads one panel's data (CSV/JSON) or snapshot (PNG).
+function exportPanel(name, format) {
+  var panel = dashCfg.panels.find(function (p) { return p.metric === name; });
+  var slot = document.querySelector('.pin-slot[data-pin="' + cssEsc(name) + '"]');
+  var names = seriesNamesFor(panel);
+  if (!names.length) return;
+  if (format === 'png') {
+    var c = slot && slot.querySelector('canvas');
+    if (!c) return;
+    var a = document.createElement('a');
+    a.href = c.toDataURL('image/png');
+    a.download = name + '.png';
+    a.click();
+    return;
+  }
+  var url = '/metrics/export?names=' + encodeURIComponent(names.join(',')) +
+    '&' + historyQS(effectiveDuration(slot));
+  fetchJSON(url).then(function (series) {
+    var text, mime;
+    if (format === 'csv') {
+      mime = 'text/csv';
+      text = 'metric,timestamp,value\r\n';
+      series.forEach(function (s) {
+        (s.points || []).forEach(function (p) { text += '"' + s.name + '",' + p.t + ',' + p.v + '\r\n'; });
+      });
+    } else {
+      mime = 'application/json';
+      text = JSON.stringify(series, null, 2);
+    }
+    var blob = new Blob([text], { type: mime });
+    var a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name + '.' + format;
+    a.click();
+    URL.revokeObjectURL(a.href);
+  }).catch(function (e) { showToast(e.message || 'export failed'); });
+}
+
+// unpinMetric removes every placement and the panel definition of one metric
+// (the auto-expire path).
+function unpinMetric(name) {
+  var panel = dashCfg.panels.find(function (p) { return p.metric === name; });
+  if (!panel) return;
+  dashCfg.panels = dashCfg.panels.filter(function (p) { return p.metric !== name; });
+  unplacePanel(panel.id);
+  if (window.Alpine && Alpine.store('ui')) {
+    var store = Alpine.store('ui');
+    store.charts = store.charts.filter(function (x) { return x !== name; });
+  }
+  persistDash();
+  renderPinned();
 }
 
 // --- edit mode -----------------------------------------------------------------
@@ -874,7 +1186,7 @@ function setEditMode(on) {
   try { localStorage.setItem('golens.editmode', on ? '1' : ''); } catch (e) {}
   var b = document.getElementById('edit-toggle');
   if (b) b.setAttribute('aria-pressed', on ? 'true' : 'false');
-  refreshSections();
+  renderPinned();
 }
 
 function toggleEditMode() { setEditMode(!editMode()); }
@@ -1325,23 +1637,63 @@ var lineInflight = {};
 function drawLineCharts() {
   var groups = {};
   document.querySelectorAll('canvas[data-history]').forEach(function (c) {
-    var n = c.getAttribute('data-history');
+    var panelName = panelNameForCanvas(c);
+    var names = seriesNamesFor(dashCfg.panels.find(function (p) { return p.metric === panelName; }));
     var qs = historyQS(effectiveDuration(c));
-    var k = n + '|' + qs;
-    (groups[k] = groups[k] || { name: n, qs: qs, canvases: [] }).canvases.push(c);
+    // A multi-series panel draws every named metric on one chart: one batch
+    // fetch covers the panel's series list (its own group).
+    var k = names.length > 1
+      ? 'multi:' + panelName + '|' + names.join(',') + '|' + qs
+      : c.getAttribute('data-history') + '|' + qs;
+    (groups[k] = groups[k] || { multi: names.length > 1, panel: panelName, names: names, name: c.getAttribute('data-history'), qs: qs, canvases: [] }).canvases.push(c);
   });
   Object.keys(groups).forEach(function (k) {
     if (lineInflight[k]) return;
     lineInflight[k] = true;
     var g = groups[k];
-    fetchJSON('/metrics/history?name=' + encodeURIComponent(g.name) + '&' + g.qs)
-      .then(function (s) {
-        var points = (s && s.points) || [];
-        g.canvases.forEach(function (c) { drawChart(c, [{ name: g.name, points: points }], {}); });
+    var url = g.multi
+      ? '/metrics/history?names=' + encodeURIComponent(g.names.join(',')) + '&' + g.qs
+      : '/metrics/history?name=' + encodeURIComponent(g.name) + '&' + g.qs;
+    fetchJSON(url)
+      .then(function (res) {
+        g.canvases.forEach(function (c) {
+          c._annotations = annotationsFor(g.name);
+          c._agg = panelAgg;
+          c._statsPanel = g.panel;
+          if (g.multi) { drawPanelSeries(c, g.panel, g.names, res); return; }
+          var points = (res && res.points) || [];
+          var hidden = hiddenSeries(g.panel);
+          var series = hidden[g.name] ? [] : [{ name: g.name, points: points }];
+          drawChart(c, series, chartOptsFor(g.panel, c));
+        });
       })
       .catch(function () {})
       .then(function () { delete lineInflight[k]; });
   });
+}
+
+// drawPanelSeries renders one multi-series panel canvas from a batch history
+// payload, honoring the legend's hidden set.
+function drawPanelSeries(c, panelName, names, batch) {
+  var hidden = hiddenSeries(panelName);
+  var series = names.filter(function (n) { return !hidden[n]; }).map(function (n) {
+    return { name: n, points: (batch[n] && batch[n].points) || [] };
+  });
+  drawChart(c, series, chartOptsFor(panelName, c));
+}
+
+// panelNameForCanvas resolves the owning panel's metric name for a canvas:
+// the nearest pin-slot's data-pin, or the canvas's own metric (the
+// server-rendered grid card) when it floats free.
+function panelNameForCanvas(c) {
+  var slot = c.closest('.pin-slot');
+  return (slot && slot.getAttribute('data-pin')) || c.getAttribute('data-history');
+}
+
+// annotationsFor returns the page bootstrap's event markers for one metric.
+function annotationsFor(name) {
+  var a = GoLensConfig.annotations || {};
+  return a[name] || [];
 }
 drawLineCharts(); // initial pass for the server-rendered grid (scripts are deferred)
 
@@ -1406,7 +1758,7 @@ function initMetricsDnD() {
 
 // After each HTMX swap: restore custom order, reapply search filter, refresh
 // pins, and repopulate the swapped-in cards' size dropdowns.
-document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); applyFilter(); renderPinned(); applyHookOrder(); populateCardSizes(); });
+document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); applyFilter(); renderPinned(); applyHookOrder(); populateCardSizes(); populateSeriesOptions(); });
 
 // --- card data polling ----------------------------------------------------------
 // The card grids no longer swap HTML on every poll: pollCards fetches the
@@ -1414,8 +1766,10 @@ document.body.addEventListener('htmx:afterSwap', function () { sortCharts(); app
 // bearing nodes in place — display value, gauge needle + scale, histogram
 // bars, HTTP columns. A full HTMX swap runs only when the card set itself
 // changed (a metric appeared or vanished), so hover tooltips, canvas charts,
-// and scroll position survive ordinary refreshes. Structural edits (pin,
-// reorder, chart type) keep their explicit htmx.ajax swaps.
+// and scroll position survive ordinary refreshes. The JSON poll re-runs
+// drawLineCharts on its tick (the golens-poll listener below), so pinned
+// charts advance without an HTMX swap; the set itself only changes through
+// those swaps, which is when the collapse/missing states re-render.
 
 function patchCard(el, c) {
   var v = el.querySelector('.metric-value');
@@ -1516,6 +1870,10 @@ function pollCards() {
 }
 setInterval(pollCards, POLL_MS);
 pollCards();
+
+// The JSON card poll re-draws the line charts too (a fresh point per tick);
+// renderPinned/HTMX swaps re-run it as well, the inflight guard dedupes.
+document.body.addEventListener('golens-poll', function () { drawLineCharts(); });
 
 // --- per-chart-unit components -------------------------------------------------
 // The composite chart blocks (runtime health, histogram time-series, endpoint
@@ -1696,7 +2054,13 @@ document.addEventListener('DOMContentLoaded', function () {
     initSectionsUI();
     loadDash();
   }
-  sortCharts(); applyFilter(); initMetricsDnD(); renderPinned(); populateCardSizes(); populateSectionOptions();
+  sortCharts(); applyFilter(); initMetricsDnD(); renderPinned(); populateCardSizes(); populateSectionOptions(); populateSeriesOptions();
+  // Restore the client-side view toggles: the aggregation selector and the
+  // zeroed-panel collapse checkbox.
+  var aggSel = document.getElementById('agg-select');
+  if (aggSel) aggSel.value = panelAgg;
+  var zeroed = document.getElementById('zeroed-toggle');
+  if (zeroed) zeroed.checked = zeroedCollapsed();
   try {
     if (sessionStorage.getItem('golens.paused') === '1') {
       setPaused(true);
@@ -1843,6 +2207,28 @@ function drawChart(canvasId, series, opts) {
     return;
   }
 
+  // Brush zoom: a client-side window over the fetched series (the panel's
+  // own drag; the timeframe selectors fetch fresh data).
+  var zoom = canvas._zoom;
+  if (zoom) {
+    series = series.map(function (s) {
+      var pts = s.points.filter(function (p) { return p.t >= zoom.t0 && p.t <= zoom.t1; });
+      return pts.length ? { name: s.name, points: pts } : s;
+    });
+    // Every series outside the brushed window (a stale zoom after a poll):
+    // drop the zoom instead of drawing an empty chart.
+    if (!series.some(function (s) { return s.points.length; })) zoom = null;
+  }
+  if (!series.length || !series[0].points.length) {
+    ctx.fillStyle = '#64748b';
+    ctx.font = '11px ui-monospace, monospace';
+    ctx.textAlign = 'center';
+    ctx.fillText('no data in window', W / 2, H / 2);
+    canvas._chartState = null;
+    canvas._chartRedraw = function () { drawChart(canvas, series, opts); };
+    return;
+  }
+
   // compute global min/max across all series
   var gMin = Infinity, gMax = -Infinity;
   series.forEach(function (s) { s.points.forEach(function (p) {
@@ -1851,6 +2237,14 @@ function drawChart(canvasId, series, opts) {
     gMin = Math.min(gMin, p.v);
     gMax = Math.max(gMax, p.v);
   }); });
+  if (opts.logScale) {
+    if (gMin <= 0) gMin = Math.max(gMax / 1000, gMax > 0 ? gMax / 100 : 1);
+    gMax = Math.max(gMax, gMin * 10);
+  }
+  // Threshold reference lines widen the scale so warn/crit stay inside it.
+  (opts.thresholds || []).forEach(function (t) {
+    if (t && t > 0) { gMin = Math.min(gMin, t); gMax = Math.max(gMax, t); }
+  });
   if (gMin === gMax) { gMin *= 0.9; gMax *= 1.1; }
   if (gMin === 0 && gMax === 0) { gMax = 1; }
   var range = gMax - gMin;
@@ -1861,7 +2255,15 @@ function drawChart(canvasId, series, opts) {
   var tRange = tMax - tMin || 1;
 
   function xPos(t) { return pad.left + ((t - tMin) / tRange) * cw; }
-  function yPos(v) { return pad.top + ch - ((v - gMin) / range) * ch; }
+  function yPos(v) {
+    if (opts.logScale) {
+      var lgMin = Math.log10(Math.max(gMin, 1e-9));
+      var lgMax = Math.log10(Math.max(gMax, lgMin + 1e-9));
+      var lg = Math.log10(Math.max(v, 1e-9));
+      return pad.top + ch - ((lg - lgMin) / (lgMax - lgMin || 1)) * ch;
+    }
+    return pad.top + ch - ((v - gMin) / range) * ch;
+  }
 
   // grid lines
   ctx.strokeStyle = '#1e293b';
@@ -1876,8 +2278,11 @@ function drawChart(canvasId, series, opts) {
   ctx.font = '10px ui-monospace, monospace';
   ctx.textAlign = 'right';
   for (var j = 0; j <= 4; j++) {
-    var v = gMax - (range * j / 4);
-    var yy = pad.top + (ch * j / 4);
+    var frac = j / 4;
+    var v = opts.logScale
+      ? Math.pow(10, Math.log10(Math.max(gMin, 1e-9)) + frac * (Math.log10(Math.max(gMax, 1e-9)) - Math.log10(Math.max(gMin, 1e-9))))
+      : gMax - (range * frac);
+    var yy = pad.top + (ch * frac);
     ctx.fillText((opts.fmtY || fmtCount)(v), pad.left - 6, yy + 3);
   }
 
@@ -1891,6 +2296,33 @@ function drawChart(canvasId, series, opts) {
     var label = d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0');
     ctx.fillText(label, x, pad.top + ch + 14);
   }
+
+  // Threshold reference lines: warn amber, crit red, with edge tags.
+  var thrColors = ['#f59e0b', '#f43f5e'];
+  (opts.thresholds || []).forEach(function (t, ti) {
+    if (!t || t <= 0 || t < gMin || t > gMax) return;
+    var y = yPos(t);
+    ctx.strokeStyle = thrColors[ti] || thrColors[0];
+    ctx.lineWidth = 1;
+    ctx.setLineDash([4, 3]);
+    ctx.beginPath(); ctx.moveTo(pad.left, y); ctx.lineTo(pad.left + cw, y); ctx.stroke();
+    ctx.setLineDash([]);
+    ctx.fillStyle = thrColors[ti] || thrColors[0];
+    ctx.textAlign = 'left';
+    ctx.fillText((ti === 0 ? 'warn' : 'crit'), pad.left + 2, y - 2);
+    ctx.textAlign = 'center';
+  });
+
+  // Annotations: vertical event ticks (alert firings) inside the window.
+  (opts.annotations || []).forEach(function (a) {
+    if (a.t < tMin || a.t > tMax) return;
+    var x = xPos(a.t);
+    ctx.strokeStyle = '#a78bfa';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(x, pad.top); ctx.lineTo(x, pad.top + ch); ctx.stroke();
+    ctx.fillStyle = '#a78bfa';
+    ctx.beginPath(); ctx.arc(x, pad.top + 4, 2.5, 0, Math.PI * 2); ctx.fill();
+  });
 
   // draw each series
   var colors = ['#34d399', '#38bdf8', '#f59e0b', '#f472b6'];
@@ -1930,12 +2362,68 @@ function drawChart(canvasId, series, opts) {
 
   // Render state for the hover tooltip (see drawChartHover): re-attached on
   // every redraw, so htmx swaps that recreate the canvas stay covered.
-  canvas._chartState = { series: series, xPos: xPos, yPos: yPos, pad: pad, W: W, H: H, fmt: opts.fmtY || null };
+  canvas._chartState = { series: series, xPos: xPos, yPos: yPos, pad: pad, W: W, H: H, fmt: opts.fmtY || null, tMin: tMin, tMax: tMax, zoomed: !!zoom };
+  canvas._annotations = opts.annotations || [];
   if (!canvas._chartRedraw || canvas._chartRedraw._base) {
     var baseRedraw = function () { drawChart(canvas, series, opts); };
     baseRedraw._base = true;
     canvas._chartRedraw = baseRedraw;
   }
+  // Synced crosshairs: every canvas in the same section band redraws its
+  // hover at the shared hover timestamp (only canvases already carrying
+  // chart state — no fetch). _syncGuard breaks the ping-pong between
+  // siblings: the originator's redraw re-triggers nobody.
+  if (canvas._syncGuard) {
+    canvas._syncGuard = false;
+    var band = canvas.closest('[data-section]');
+    if (band) {
+      band.querySelectorAll('canvas').forEach(function (o) {
+        if (o !== canvas && o._hoverT !== undefined && o._chartState) drawChartHover(o, o._hoverX, o._hoverY);
+      });
+    }
+    canvas._syncGuard = true;
+  }
+  drawPanelStats(canvas, series);
+}
+
+// drawPanelStats renders the interactive legend's per-series summary stats
+// (min / max / avg / last) into the panel's legend block, when present.
+// Stats match by series name (the legend item's data-series), never by
+// position — hidden series drop out of the drawn list, which would shift
+// every index.
+function drawPanelStats(canvas, series) {
+  var slot = canvas.closest('.pin-slot');
+  if (!slot) return;
+  var legend = slot.querySelector('.series-legend');
+  if (!legend) return;
+  var agg = canvas._agg || 'avg';
+  var byName = {};
+  series.forEach(function (s) { if (s.name !== undefined) byName[s.name] = s; });
+  legend.querySelectorAll('.legend-item').forEach(function (item) {
+    var name = item.getAttribute('data-series');
+    var stats;
+    var s = byName[name];
+    if (hiddenSeries(canvas._statsPanel || slot.getAttribute('data-pin'))[name]) {
+      stats = 'hidden';
+    } else if (!s || !s.points.length) {
+      stats = 'no data';
+    } else {
+      var vals = s.points.map(function (p) { return p.v; });
+      var min = Math.min.apply(null, vals), max = Math.max.apply(null, vals);
+      var sum = vals.reduce(function (a, b) { return a + b; }, 0);
+      var avg = sum / vals.length;
+      var aggVal = agg === 'sum' ? sum : agg === 'min' ? min : agg === 'max' ? max : avg;
+      stats = 'min ' + fmtCount(min) + ' / max ' + fmtCount(max) +
+        ' / ' + agg + ' ' + fmtCount(aggVal) + ' / last ' + fmtCount(s.points[s.points.length - 1].v);
+    }
+    var statsEl = item.querySelector('.legend-stats');
+    if (!statsEl) {
+      statsEl = document.createElement('span');
+      statsEl.className = 'legend-stats';
+      item.appendChild(statsEl);
+    }
+    if (statsEl.textContent !== stats) statsEl.textContent = stats;
+  });
 }
 
 // --- line chart hover ----------------------------------------------------------
@@ -1955,6 +2443,9 @@ function drawChartHover(c, mx, my) {
   var ctx = c.getContext('2d');
   var colors = ['#34d399', '#38bdf8', '#f59e0b', '#f472b6'];
   var rows = [], hoverT = null;
+  // Crosshair: one vertical line at the hover position, drawn last so it
+  // sits over the series but under the tooltip.
+  var crossX = null;
   st.series.forEach(function (s, si) {
     var pts = s.points;
     if (!pts.length) return;
@@ -1965,6 +2456,7 @@ function drawChartHover(c, mx, my) {
       if (d < bd) { bd = d; best = p; }
     });
     var x = st.xPos(best.t), y = st.yPos(best.v);
+    if (crossX === null || Math.abs(x - mx) < Math.abs(crossX - mx)) crossX = x;
     var color = colors[si % colors.length];
     ctx.fillStyle = color;
     ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI * 2); ctx.fill();
@@ -1973,6 +2465,11 @@ function drawChartHover(c, mx, my) {
     if (hoverT === null) hoverT = best.t;
   });
   if (!rows.length) return;
+  if (crossX !== null) {
+    ctx.strokeStyle = 'rgba(148, 163, 184, 0.5)';
+    ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(crossX, st.pad.top); ctx.lineTo(crossX, st.H - st.pad.bottom); ctx.stroke();
+  }
   var d = new Date(hoverT * 1000);
   rows.unshift({
     name: d.getHours().toString().padStart(2, '0') + ':' + d.getMinutes().toString().padStart(2, '0') + ':' + d.getSeconds().toString().padStart(2, '0'),
@@ -2023,17 +2520,117 @@ function drawChartHover(c, mx, my) {
 
 document.addEventListener('mousemove', function (e) {
   var c = e.target;
-  if (!(c instanceof HTMLCanvasElement) || !c._chartState) return;
+  if (!(c instanceof HTMLCanvasElement)) return;
   var rect = c.getBoundingClientRect();
   var mx = e.clientX - rect.left, my = e.clientY - rect.top;
+  if (c._brushing) return;
+  if (!c._chartState) return;
   if (mx < 0 || my < 0 || mx > rect.width || my > rect.height) return;
+  // Remember the hover for the synced-crosshair redraws (drawChart re-enters
+  // drawChartHover on every sibling).
+  c._hoverX = mx; c._hoverY = my;
+  var st = c._chartState;
+  // Recompute the hovered timestamp the same way drawChartHover does (nearest
+  // sample of the first drawn series), then redraw the band's other charts at
+  // the same timestamp — the synced crosshair.
+  var s0 = st.series.find(function (s) { return s.points.length; });
+  if (s0) {
+    var best = s0.points[0], bd = Infinity;
+    s0.points.forEach(function (p) {
+      var d = Math.abs(st.xPos(p.t) - mx);
+      if (d < bd) { bd = d; best = p; }
+    });
+    c._hoverT = best.t;
+    c._syncGuard = true;
+    syncCrosshairs(c);
+  }
   drawChartHover(c, mx, my);
 });
 document.addEventListener('mouseout', function (e) {
   var c = e.target;
   if (c instanceof HTMLCanvasElement && c._chartState && (!e.relatedTarget || e.relatedTarget !== c)) {
     clearChartHover(c);
+    c._hoverT = undefined;
+    syncCrosshairs(c);
   }
+});
+
+// syncCrosshairs redraws the hover on every sibling canvas in the same band
+// at its own last-hover position, so all crosshairs sit on the same timestamp.
+function syncCrosshairs(src) {
+  var band = src.closest('[data-section]');
+  if (!band) return;
+  band.querySelectorAll('canvas').forEach(function (o) {
+    if (o === src || !o._chartState || o._hoverT === undefined) return;
+    drawChartHover(o, o._hoverX, o._hoverY);
+  });
+}
+
+// --- brush zoom ----------------------------------------------------------------
+// Drag across a chart canvas to zoom into the dragged time window; double-
+// click resets. State lives on the canvas (_zoom); the in-drag canvas is
+// tracked at module level (a DOM event object cannot carry it between the
+// separate mousedown/mousemove dispatches).
+
+var brushCanvas = null;
+
+function brushMove(e) {
+  var c = brushCanvas;
+  if (!c || !c._brushing) return;
+  var rect = c.getBoundingClientRect();
+  var mx = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  c._brushCur = mx;
+  var ctx = c.getContext('2d');
+  if (c._chartRedraw) c._chartRedraw();
+  var st = c._chartState;
+  if (!st) return;
+  var x0 = Math.min(c._brushStart, mx), x1 = Math.max(c._brushStart, mx);
+  ctx.fillStyle = 'rgba(56, 189, 248, 0.18)';
+  ctx.fillRect(x0, st.pad.top, x1 - x0, st.H - st.pad.top - st.pad.bottom);
+  ctx.strokeStyle = '#38bdf8';
+  ctx.strokeRect(x0 + 0.5, st.pad.top + 0.5, x1 - x0 - 1, st.H - st.pad.top - st.pad.bottom - 1);
+}
+
+document.addEventListener('mousedown', function (e) {
+  var c = e.target;
+  if (!(c instanceof HTMLCanvasElement) || !c._chartState) return;
+  if (editMode()) return; // edit-mode drags move cards, they never brush
+  var rect = c.getBoundingClientRect();
+  var mx = e.clientX - rect.left;
+  if (mx < 0 || mx > rect.width) return;
+  c._brushing = true;
+  c._brushStart = mx;
+  c._brushCur = mx;
+  brushCanvas = c;
+  e.preventDefault();
+});
+document.addEventListener('mousemove', function (e) {
+  if (brushCanvas) brushMove(e);
+});
+document.addEventListener('mouseup', function (e) {
+  var c = brushCanvas;
+  if (!c || !c._brushing) return;
+  brushCanvas = null;
+  c._brushing = false;
+  var rect = c.getBoundingClientRect();
+  var mx = Math.max(0, Math.min(rect.width, e.clientX - rect.left));
+  var x0 = Math.min(c._brushStart, mx), x1 = Math.max(c._brushStart, mx);
+  c._brushStart = null; c._brushCur = null;
+  var st = c._chartState;
+  if (!st || x1 - x0 < 5) { if (c._chartRedraw) c._chartRedraw(); return; } // a click, not a drag
+  // Pixels back to timestamps through the drawn window's linear mapping.
+  var cw = st.W - st.pad.left - st.pad.right;
+  var f0 = (x0 - st.pad.left) / cw, f1 = (x1 - st.pad.left) / cw;
+  var t0 = st.tMin + f0 * (st.tMax - st.tMin);
+  var t1 = st.tMin + f1 * (st.tMax - st.tMin);
+  c._zoom = { t0: Math.round(t0), t1: Math.round(t1) };
+  if (c._chartRedraw) c._chartRedraw();
+});
+document.addEventListener('dblclick', function (e) {
+  var c = e.target;
+  if (!(c instanceof HTMLCanvasElement) || !c._zoom) return;
+  c._zoom = null;
+  if (c._chartRedraw) c._chartRedraw();
 });
 
 // --- runtime chart units --------------------------------------------------------

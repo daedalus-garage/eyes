@@ -1272,3 +1272,195 @@ func TestExpandSectionsInternalsComposite(t *testing.T) {
 		t.Errorf("familyless layout grew internals units: %+v", out[0].Items)
 	}
 }
+
+// panelMetrics is the multi-series data model: the effective series list is
+// Metric (the primary, backward-compatible series) plus Metrics, deduped,
+// empties dropped. Old documents carrying only Metric keep working; a
+// metrics-only panel (no primary) still yields its full list.
+func TestPanelMetricsDedupesSeriesList(t *testing.T) {
+	tests := []struct {
+		name  string
+		panel DashboardPanel
+		want  []string
+	}{
+		{"legacy single metric", DashboardPanel{Metric: "queue_depth"}, []string{"queue_depth"}},
+		{"single metric, empty extras", DashboardPanel{Metric: "queue_depth", Metrics: []string{}}, []string{"queue_depth"}},
+		{"metrics only", DashboardPanel{Metrics: []string{"a", "b"}}, []string{"a", "b"}},
+		{"primary joined by extras", DashboardPanel{Metric: "a", Metrics: []string{"b", "c"}}, []string{"a", "b", "c"}},
+		{"extras duplicating the primary dedupe", DashboardPanel{Metric: "a", Metrics: []string{"a", "b"}}, []string{"a", "b"}},
+		{"empty extras dropped", DashboardPanel{Metric: "a", Metrics: []string{"", "b"}}, []string{"a", "b"}},
+		{"invalid empty panel", DashboardPanel{}, nil},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := panelMetrics(tc.panel)
+			if fmt.Sprint(got) != fmt.Sprint(tc.want) {
+				t.Errorf("panelMetrics(%+v) = %v, want %v", tc.panel, got, tc.want)
+			}
+		})
+	}
+}
+
+// The multi-target PUT round-trip: a panel naming several series (metric plus
+// metrics) and the auto-expire flag echo back and persist; a legacy
+// single-metric document still PUTs and keeps its metric with no series
+// entries (the empty metrics list is omitted on the wire, `omitempty`).
+func TestDashboardConfigPutMultiSeriesRoundTrip(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	h := r.dashboardConfigHandler()
+
+	doc := `{"version":1,"panels":[
+	           {"id":"p1","metric":"queue_depth","metrics":["events_total","job_duration_seconds"],
+	            "auto_expire":true,"chart_type":"line","unit":"reqs","scale":"log",
+	            "warn_threshold":10,"crit_threshold":90,"size":"8x4"},
+	           {"id":"p2","metric":"legacy_single","chart_type":"bars"}],
+	         "order":{"all_metrics":[],"hooks":[],"endpoints":[]}}`
+	rec := configRequest(h, http.MethodPut, doc)
+	if rec.Code != 200 {
+		t.Fatalf("PUT status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	saved := decodeConfig(t, rec)
+	if len(saved.Panels) != 2 {
+		t.Fatalf("echoed panels = %+v, want 2", saved.Panels)
+	}
+	multi := saved.Panels[0]
+	if multi.Metric != "queue_depth" {
+		t.Errorf("primary series = %q, want queue_depth", multi.Metric)
+	}
+	if fmt.Sprint(multi.Metrics) != fmt.Sprint([]string{"events_total", "job_duration_seconds"}) {
+		t.Errorf("series list = %v, want [events_total job_duration_seconds]", multi.Metrics)
+	}
+	if !multi.AutoExpire {
+		t.Error("auto_expire = false, want true")
+	}
+	if multi.Unit != "reqs" || multi.Scale != "log" || multi.WarnThreshold != 10 || multi.CritThreshold != 90 {
+		t.Errorf("unit/scale/thresholds not echoed: %+v", multi)
+	}
+	// Backward compatibility: the legacy panel keeps its metric and no
+	// series entries. The metrics array itself is absent from the wire for
+	// an empty list (`metrics,omitempty` omits even a normalized empty
+	// slice), so the decoded field is nil — the in-memory document still
+	// carries the array.
+	legacy := saved.Panels[1]
+	if legacy.Metric != "legacy_single" || len(legacy.Metrics) != 0 {
+		t.Errorf("legacy panel = %+v, want metric kept, no series entries", legacy)
+	}
+
+	rec = configRequest(h, http.MethodGet, "")
+	got := decodeConfig(t, rec)
+	if len(got.Panels) != 2 {
+		t.Fatalf("GET after PUT = %+v, want 2 panels", got.Panels)
+	}
+	if fmt.Sprint(got.Panels[0].Metrics) != fmt.Sprint([]string{"events_total", "job_duration_seconds"}) {
+		t.Errorf("persisted series list = %v", got.Panels[0].Metrics)
+	}
+	if !got.Panels[0].AutoExpire {
+		t.Error("persisted auto_expire = false, want true")
+	}
+	if got.Panels[1].Metric != "legacy_single" || len(got.Panels[1].Metrics) != 0 {
+		t.Errorf("persisted legacy panel = %+v, want metric kept, no series entries", got.Panels[1])
+	}
+}
+
+// The extended panel vocabulary validates on PUT: an empty entry inside
+// metrics is rejected, one metric naming two panels (a series claimed twice)
+// is rejected, and crit must not undercut warn. None of these may slip
+// through as a 200 with a half-valid document.
+func TestDashboardConfigPutPanelValidationCases(t *testing.T) {
+	tests := []struct {
+		name string
+		body string
+	}{
+		{"empty metrics entry", `{"version":1,"panels":[{"id":"p1","metric":"m1","metrics":[""]}]}`},
+		{"series claimed by two panels", `{"version":1,"panels":[{"id":"p1","metric":"queue_depth"},{"id":"p2","metric":"events_total","metrics":["queue_depth"]}]}`},
+		{"crit below warn", `{"version":1,"panels":[{"id":"p1","metric":"m1","warn_threshold":10,"crit_threshold":5}]}`},
+		{"negative threshold", `{"version":1,"panels":[{"id":"p1","metric":"m1","warn_threshold":-1}]}`},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			r := newConfigRegistry(t, DefaultConfig())
+			rec := configRequest(r.dashboardConfigHandler(), http.MethodPut, tc.body)
+			if rec.Code != http.StatusBadRequest {
+				t.Fatalf("status = %d, want 400, body %s", rec.Code, rec.Body.String())
+			}
+			var e map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &e); err != nil {
+				t.Fatalf("error body is not valid JSON: %q", rec.Body.String())
+			}
+			if e["error"] == "" {
+				t.Error("error body missing error message")
+			}
+		})
+	}
+}
+
+// panelThresholdsValid is the threshold arithmetic behind validatePanelPut:
+// both thresholds must be non-negative, and when both are set crit must not
+// undercut warn. Zero means unset, so a warn-only or crit-only panel is
+// coherent whatever the other side carries.
+func TestPanelThresholdsValid(t *testing.T) {
+	tests := []struct {
+		name string
+		warn float64
+		crit float64
+		want bool
+	}{
+		{"both unset", 0, 0, true},
+		{"warn only", 10, 0, true},
+		{"crit only", 0, 90, true},
+		{"crit at warn", 10, 10, true},
+		{"crit above warn", 10, 90, true},
+		{"crit below warn", 10, 5, false},
+		{"negative warn", -1, 0, false},
+		{"negative crit", 0, -1, false},
+		{"both negative", -5, -1, false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := panelThresholdsValid(&DashboardPanel{WarnThreshold: tc.warn, CritThreshold: tc.crit})
+			if got != tc.want {
+				t.Errorf("panelThresholdsValid(warn=%v, crit=%v) = %v, want %v", tc.warn, tc.crit, got, tc.want)
+			}
+		})
+	}
+}
+
+// validatePanelExtras checks the chart-capabilities vocabulary on PUT: the
+// series entries must be non-empty, and unit/scale must come from their
+// fixed sets (or stay empty). Each violation names its own 400 message; a
+// valid panel passes.
+func TestValidatePanelExtrasVocabulary(t *testing.T) {
+	valid := DashboardPanel{Metrics: []string{"a", "b"}, Unit: "reqs", Scale: "log"}
+	if ok := validatePanelExtras(&valid, httptest.NewRecorder()); !ok {
+		t.Error("valid extras rejected")
+	}
+
+	tests := []struct {
+		name    string
+		panel   DashboardPanel
+		wantMsg string
+	}{
+		{"empty series entry", DashboardPanel{Metrics: []string{"a", ""}}, "panel metrics entries must be non-empty metric names"},
+		{"unknown unit", DashboardPanel{Unit: "furlongs"}, "panel unit must be one of: bytes, ms, s, percent, currency, reqs"},
+		{"unknown scale", DashboardPanel{Scale: "sqrt"}, "panel scale must be linear, log, or empty"},
+		{"crit below warn", DashboardPanel{WarnThreshold: 10, CritThreshold: 5}, "panel crit_threshold must be >= warn_threshold (0 = unset)"},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			rec := httptest.NewRecorder()
+			if validatePanelExtras(&tc.panel, rec) {
+				t.Fatalf("invalid panel accepted: %+v", tc.panel)
+			}
+			if rec.Code != http.StatusBadRequest {
+				t.Errorf("status = %d, want 400", rec.Code)
+			}
+			var body map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &body); err != nil {
+				t.Fatalf("error body is not valid JSON: %q", rec.Body.String())
+			}
+			if body["error"] != tc.wantMsg {
+				t.Errorf("error = %q, want %q", body["error"], tc.wantMsg)
+			}
+		})
+	}
+}

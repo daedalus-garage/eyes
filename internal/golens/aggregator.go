@@ -37,6 +37,11 @@ type window struct {
 	max              float64
 	start            time.Time
 	histogramBuckets map[float64]int64 // histogram bucket counts (boundary -> count)
+	// flushed marks a window whose store has landed: it is set before the
+	// map entry is deleted, so a history read in that span stops seeing the
+	// window here and reads the committed row from storage instead. Guarded
+	// by a.mu.
+	flushed bool
 }
 
 func newAggregator(_ Storage, _ time.Duration) *aggregator {
@@ -107,11 +112,17 @@ func (w *window) buckets() []HistogramBucket {
 
 // partial returns a snapshot of the metric's currently open (unflushed)
 // window, if one exists, so history reads can include the in-flight point.
+// A window already handed off to storage (flushed) is not served: the
+// read's storage query carries it, and serving it here too would double the
+// point.
 func (a *aggregator) partial(name string) (AggregatedMetric, bool) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	w, ok := a.windows[name]
 	if !ok {
+		return AggregatedMetric{}, false
+	}
+	if w.flushed {
 		return AggregatedMetric{}, false
 	}
 	return AggregatedMetric{
@@ -126,11 +137,32 @@ func (a *aggregator) partial(name string) (AggregatedMetric, bool) {
 	}, true
 }
 
-// flushAll materializes every open window into the storage backend.
+// flushAll materializes every open window into the storage backend. There is
+// exactly one flusher: add runs on the registry's loop goroutine (via
+// process), and flushAll runs there too (the flush ticker and the shutdown
+// flush) — or, when the loop was never started, on the closing caller with
+// no loop to contend with. Adds and flushes are therefore never concurrent:
+// windows are not mutated while a flush snapshots them, and a name deleted
+// mid-flush cannot be re-created before the flush returns. The history read
+// (partial, on HTTP handler goroutines) is the only concurrent actor. The
+// hand-off is store, then flag, then delete: partial serves the window until
+// the store lands, the flag (set alone under the lock, BEFORE the delete, so
+// readers in that span observe it) stops partial, and the delete retires the
+// entry. HistoryAgg snapshots partial BEFORE querying storage, so a partial
+// miss orders the query after the completed store, and its dedup folds a
+// window that both sources still carry into a single point — one of the two
+// sources always serves the window. The dedup matches by window span, which
+// is exact where the backend preserves timestamps (memory) and approximate
+// at second resolution (sqlite): a sub-second window whose span does not
+// cross a second boundary can still reach the fold twice if a read lands in
+// the flag-to-delete span. A failed store leaves the flag unset and the
+// window in place for the next flush to retry.
 func (a *aggregator) flushAll(r *Registry) {
 	a.mu.Lock()
-	wins := a.windows
-	a.windows = make(map[string]*window, len(wins))
+	wins := make(map[string]*window, len(a.windows))
+	for name, w := range a.windows {
+		wins[name] = w
+	}
 	a.mu.Unlock()
 
 	if len(wins) == 0 {
@@ -142,6 +174,7 @@ func (a *aggregator) flushAll(r *Registry) {
 		ctx = context.Background()
 	}
 	for name, w := range wins {
+		a.mu.Lock()
 		agg := AggregatedMetric{
 			Name:             name,
 			Count:            w.count,
@@ -152,10 +185,26 @@ func (a *aggregator) flushAll(r *Registry) {
 			WindowEnd:        now,
 			HistogramBuckets: w.buckets(),
 		}
+		a.mu.Unlock()
 		if err := r.storage.Store(ctx, agg); err != nil {
 			if r.debug {
 				log.Printf("[golens] storage flush failed for %s: %v", name, err)
 			}
+			// The window stays unflagged and in a.windows: reads keep
+			// seeing it and the next flush retries.
+			continue
 		}
+		// Flag before deleting so the flag is observable while the entry is
+		// still in the map: a reader in that span skips the window here and
+		// picks it up from storage instead of counting it twice. Two
+		// critical sections, not one: in one section the flag would be
+		// invisible to every reader (it retires the entry atomically with
+		// its own setting) and suppress nothing.
+		a.mu.Lock()
+		w.flushed = true
+		a.mu.Unlock()
+		a.mu.Lock()
+		delete(a.windows, name)
+		a.mu.Unlock()
 	}
 }

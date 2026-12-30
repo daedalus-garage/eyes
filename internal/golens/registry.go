@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"math"
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -570,27 +572,64 @@ type HistorySeries struct {
 
 // History queries storage for a metric's roll-up history over the given duration.
 func (r *Registry) History(name string, dur time.Duration) HistorySeries {
+	return r.HistoryAgg(name, dur, "")
+}
+
+// HistoryAgg queries storage for a metric's roll-up history over the given
+// duration, folding each aggregation window down to one point with agg:
+// "avg" (default), "sum", "min", "max", "p95", or "p99". The aggregator's
+// in-flight window is snapshotted BEFORE the storage query: a partial miss
+// means the window's store has already landed (the flusher flags a window
+// as soon as its store completes, before retiring it), which orders this
+// query after the commit — so the current window always reaches the fold
+// through at least one source; the in-body dedup keeps it to one point
+// where both sources carry it.
+func (r *Registry) HistoryAgg(name string, dur time.Duration, agg string) HistorySeries {
 	ctx := r.ctx
 	if ctx == nil {
 		ctx = context.Background()
 	}
 	from := time.Now().Add(-dur)
 	q := Query{Name: name, From: from, To: time.Now()}
+	// Snapshot the in-flight window BEFORE the storage query: a partial miss
+	// means the flusher has already flagged (stored) this window, which
+	// orders the query below after the commit, so the window reaches the
+	// reader through at least one source. Both serving it (store committed,
+	// flag or delete not yet observed) collapses to one through the dedup
+	// on the stored row's window span.
+	pw, havePartial := r.agg.partial(name)
 	aggs, err := r.storage.Query(ctx, q)
 	if err != nil {
 		return HistorySeries{Name: name}
 	}
-	// Append the aggregator's in-flight window so a freshly started process
-	// or sparse traffic still yields a current point instead of "no data".
-	if pw, ok := r.agg.partial(name); ok {
-		aggs = append(aggs, pw)
+	if havePartial {
+		dup := false
+		for _, a := range aggs {
+			// A metric's windows are sequential: an earlier window of the
+			// same metric ends at or before the current window's start, so
+			// only the in-flight window's own committed row can overlap it
+			// (Name equal, end after its start) — matching it here drops
+			// the copy and keeps the committed one. Anchored on WindowEnd
+			// because backends may truncate start times on the way back
+			// (SQLite reads them at second resolution), which would break
+			// exact timestamp equality; it is exact where timestamps round
+			// trip (memory) and approximate at second resolution for
+			// sub-second windows.
+			if a.Name == pw.Name && a.WindowEnd.After(pw.WindowStart) {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			aggs = append(aggs, pw)
+		}
 	}
 	if len(aggs) == 0 {
 		return HistorySeries{Name: name}
 	}
 
 	histogramBounds := r.histogramBounds(name)
-	pts := historyPoints(aggs, histogramBounds)
+	pts := historyPoints(aggs, histogramBounds, agg)
 	return HistorySeries{
 		Name:            name,
 		Points:          pts,
@@ -614,16 +653,15 @@ func (r *Registry) histogramBounds(name string) []float64 {
 // last) when bounds exist. Storage may hold bucket slices in arbitrary order
 // (map-iteration order is scrambled at flush time); this also repairs data
 // already at rest, and matches the client's index-against-bounds layout.
-func historyPoints(aggs []AggregatedMetric, histogramBounds []float64) []HistoryPoint {
+// agg folds each window to one value: "avg" (the default — Sum/Count),
+// "sum", "min", "max", or a histogram percentile ("p95", "p99", nearest-rank
+// over the window's buckets). Unknown values fall back to the average.
+func historyPoints(aggs []AggregatedMetric, histogramBounds []float64, agg string) []HistoryPoint {
 	pts := make([]HistoryPoint, 0, len(aggs))
 	for _, a := range aggs {
-		avg := a.Sum / float64(a.Count)
-		if a.Count == 0 {
-			avg = 0
-		}
 		pts = append(pts, HistoryPoint{
 			T:                a.WindowEnd.Unix(),
-			V:                avg,
+			V:                foldWindow(a, agg),
 			Min:              a.Min,
 			Max:              a.Max,
 			HistogramBuckets: a.HistogramBuckets,
@@ -635,6 +673,65 @@ func historyPoints(aggs []AggregatedMetric, histogramBounds []float64) []History
 		}
 	}
 	return pts
+}
+
+// foldWindow folds one aggregated window to a single value per the agg
+// vocabulary: "avg" (the default — Sum/Count), "sum", "min", "max", or a
+// histogram percentile ("p95", "p99", nearest-rank over the window's
+// buckets). Unknown values fall back to the average.
+func foldWindow(a AggregatedMetric, agg string) float64 {
+	v := a.Sum / float64(a.Count)
+	if a.Count == 0 {
+		v = 0
+	}
+	switch agg {
+	case "sum":
+		v = a.Sum
+	case "min":
+		v = a.Min
+	case "max":
+		v = a.Max
+	case "p95", "p99":
+		q := 0.95
+		if agg == "p99" {
+			q = 0.99
+		}
+		v = windowQuantile(a, q)
+	}
+	return v
+}
+
+// windowQuantile computes the nearest-rank quantile of one aggregation window
+// from its stored buckets (a zero-window without data yields 0).
+func windowQuantile(a AggregatedMetric, q float64) float64 {
+	if a.Count <= 0 || len(a.HistogramBuckets) == 0 {
+		return 0
+	}
+	type boundCount struct {
+		bound float64
+		count int64
+	}
+	buckets := make([]boundCount, 0, len(a.HistogramBuckets))
+	for _, b := range a.HistogramBuckets {
+		buckets = append(buckets, boundCount{b.UpperBound, b.Count})
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i].bound < buckets[j].bound })
+	rank := int64(math.Ceil(q * float64(a.Count)))
+	if rank < 1 {
+		rank = 1
+	}
+	var cum int64
+	for i, b := range buckets {
+		cum += b.count
+		if cum >= rank {
+			if b.bound == histOverflowBound && i > 0 {
+				// +Inf bucket: the previous bound is the only finite anchor.
+				return buckets[i-1].bound
+			}
+			return b.bound
+		}
+	}
+	return buckets[len(buckets)-1].bound
 }
 
 // orderedBuckets rebuilds a stored bucket slice into bounds order, with the

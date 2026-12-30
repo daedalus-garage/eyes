@@ -833,6 +833,10 @@ body.edit-mode .dash-section > .sec-head:active { cursor: grabbing; }
   text-align: center;
 }
 .pin-size-x { align-self: center; font-family: var(--font-mono); font-size: 0.625rem; color: var(--text-muted); }
+/* The multi-series "+ series" dropdown sizes like the width/height selects. */
+.pin-add-series { width: 4.5rem; text-align: left; text-align-last: left; }
+.legend-remove { margin-left: 0.25rem; color: var(--text-muted); cursor: pointer; }
+.legend-remove:hover { color: #f43f5e; }
 #edit-toggle[aria-pressed="true"] { border-color: rgba(52, 211, 153, 0.4); color: #34d399; }
 
 /* --- modals ------------------------------------------------------------------- */
@@ -939,6 +943,26 @@ details.tpl-help summary:hover { color: var(--text-muted); }
 .pin-remove:hover { background: rgba(244, 63, 94, 0.85); }
 .pin-btn:hover { background: var(--raised-hover); }
 .pin-missing { padding: 1.25rem; font-family: var(--font-mono); font-size: 0.75rem; color: var(--text-ghost); }
+
+/* Multi-series panels: interactive legend with per-series summary stats,
+   threshold chips, and the export menu. */
+.series-legend { display: flex; flex-wrap: wrap; gap: 0.25rem 0.75rem; margin-top: 0.375rem; font-family: var(--font-mono); font-size: 0.625rem; color: var(--text-body); }
+.legend-item { display: inline-flex; align-items: baseline; gap: 0.3rem; cursor: pointer; user-select: none; }
+.legend-item .legend-swatch { display: inline-block; width: 0.5rem; height: 0.5rem; border-radius: 0.125rem; }
+.legend-item.legend-off { opacity: 0.4; text-decoration: line-through; }
+.legend-stats { color: var(--text-ghost); }
+.pin-flags { display: flex; flex-wrap: wrap; gap: 0.25rem; margin-bottom: 0.375rem; }
+.chip-warn { color: #fbbf24; border-color: #fbbf24; }
+.chip-crit { color: #f43f5e; border-color: #f43f5e; }
+.panel-export { position: absolute; top: 0.375rem; right: 0.375rem; z-index: 2; font-family: var(--font-mono); font-size: 0.625rem; }
+.panel-export .export-btn { background: var(--surface-deep); color: var(--text-muted); border: 1px solid var(--border); border-radius: 0.25rem; padding: 0.125rem 0.375rem; cursor: pointer; }
+.panel-export .export-menu { display: inline-flex; gap: 0.25rem; margin-left: 0.25rem; }
+.panel-export .export-item { background: var(--surface-deep); color: var(--text-body); border: 1px solid var(--border); border-radius: 0.25rem; padding: 0.125rem 0.375rem; cursor: pointer; }
+
+/* Zeroed-panel collapse: a compact band replacing the card body. */
+.pin-zeroed { height: auto !important; min-height: 0; }
+.zeroed-inline { display: flex; align-items: center; gap: 0.375rem; padding: 0.5rem 0.75rem; font-family: var(--font-mono); font-size: 0.625rem; color: var(--text-ghost); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.zeroed-tag { border: 1px solid var(--border); border-radius: 0.25rem; padding: 0 0.25rem; color: var(--text-muted); }
 .pin-slot { position: relative; }
 
 /* --- endpoint latency card ------------------------------------------------------ */

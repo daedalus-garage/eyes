@@ -5,9 +5,11 @@ import (
 	"database/sql"
 	"fmt"
 	"log"
+	"math"
 	"regexp"
 	"runtime"
 	"slices"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -570,6 +572,13 @@ type HistorySeries struct {
 
 // History queries storage for a metric's roll-up history over the given duration.
 func (r *Registry) History(name string, dur time.Duration) HistorySeries {
+	return r.HistoryAgg(name, dur, "")
+}
+
+// HistoryAgg queries storage for a metric's roll-up history over the given
+// duration, folding each aggregation window down to one point with agg:
+// "avg" (default), "sum", "min", "max", "p95", or "p99".
+func (r *Registry) HistoryAgg(name string, dur time.Duration, agg string) HistorySeries {
 	ctx := r.ctx
 	if ctx == nil {
 		ctx = context.Background()
@@ -590,7 +599,7 @@ func (r *Registry) History(name string, dur time.Duration) HistorySeries {
 	}
 
 	histogramBounds := r.histogramBounds(name)
-	pts := historyPoints(aggs, histogramBounds)
+	pts := historyPoints(aggs, histogramBounds, agg)
 	return HistorySeries{
 		Name:            name,
 		Points:          pts,
@@ -614,16 +623,33 @@ func (r *Registry) histogramBounds(name string) []float64 {
 // last) when bounds exist. Storage may hold bucket slices in arbitrary order
 // (map-iteration order is scrambled at flush time); this also repairs data
 // already at rest, and matches the client's index-against-bounds layout.
-func historyPoints(aggs []AggregatedMetric, histogramBounds []float64) []HistoryPoint {
+// agg folds each window to one value: "avg" (the default — Sum/Count),
+// "sum", "min", "max", or a histogram percentile ("p95", "p99", nearest-rank
+// over the window's buckets). Unknown values fall back to the average.
+func historyPoints(aggs []AggregatedMetric, histogramBounds []float64, agg string) []HistoryPoint {
 	pts := make([]HistoryPoint, 0, len(aggs))
 	for _, a := range aggs {
-		avg := a.Sum / float64(a.Count)
+		v := a.Sum / float64(a.Count)
 		if a.Count == 0 {
-			avg = 0
+			v = 0
+		}
+		switch agg {
+		case "sum":
+			v = a.Sum
+		case "min":
+			v = a.Min
+		case "max":
+			v = a.Max
+		case "p95", "p99":
+			q := 0.95
+			if agg == "p99" {
+				q = 0.99
+			}
+			v = windowQuantile(a, q)
 		}
 		pts = append(pts, HistoryPoint{
 			T:                a.WindowEnd.Unix(),
-			V:                avg,
+			V:                v,
 			Min:              a.Min,
 			Max:              a.Max,
 			HistogramBuckets: a.HistogramBuckets,
@@ -635,6 +661,39 @@ func historyPoints(aggs []AggregatedMetric, histogramBounds []float64) []History
 		}
 	}
 	return pts
+}
+
+// windowQuantile computes the nearest-rank quantile of one aggregation window
+// from its stored buckets (a zero-window without data yields 0).
+func windowQuantile(a AggregatedMetric, q float64) float64 {
+	if a.Count <= 0 || len(a.HistogramBuckets) == 0 {
+		return 0
+	}
+	type boundCount struct {
+		bound float64
+		count int64
+	}
+	buckets := make([]boundCount, 0, len(a.HistogramBuckets))
+	for _, b := range a.HistogramBuckets {
+		buckets = append(buckets, boundCount{b.UpperBound, b.Count})
+	}
+	sort.Slice(buckets, func(i, j int) bool { return buckets[i].bound < buckets[j].bound })
+	rank := int64(math.Ceil(q * float64(a.Count)))
+	if rank < 1 {
+		rank = 1
+	}
+	var cum int64
+	for i, b := range buckets {
+		cum += b.count
+		if cum >= rank {
+			if b.bound == histOverflowBound && i > 0 {
+				// +Inf bucket: the previous bound is the only finite anchor.
+				return buckets[i-1].bound
+			}
+			return b.bound
+		}
+	}
+	return buckets[len(buckets)-1].bound
 }
 
 // orderedBuckets rebuilds a stored bucket slice into bounds order, with the

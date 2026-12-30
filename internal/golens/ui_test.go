@@ -2523,3 +2523,464 @@ func TestDashboardAddChartModalLayout(t *testing.T) {
 		t.Error("modal search input missing the spacing class")
 	}
 }
+
+// The HTTP metric grouping is exact-membership, not substring: a caller
+// metric that merely mentions request/response/http (e.g. wings_requests_total)
+// must render as its own card, must not fold into the HTTP card's total, and
+// must not shadow the module's own http_requests_total family — the family
+// still folds into the HTTP card unchanged (verified defect, 2026-12-29: the
+// old strings.Contains match hid nine live panels on the wings embed and
+// silently inflated totalHTTP).
+func TestBuildCardsCallerRequestNamedMetricNotSwallowed(t *testing.T) {
+	snaps := []MetricSnapshot{
+		// The caller's foreign request-named metric.
+		{Name: "wings_requests_total", Type: "counter", Value: 42},
+		// The module's own family: the fixed per-class children plus the
+		// error counter. The labeled parent is stale once children exist and
+		// must not double-count.
+		{Name: "http_requests_total", Type: "counter", Value: 1000, LabelValues: []Label{{Name: "status", Value: "200"}}},
+		{Name: "http_requests_total_2xx", Type: "counter", Value: 150},
+		{Name: "http_requests_total_3xx", Type: "counter", Value: 10},
+		{Name: "http_requests_total_4xx", Type: "counter", Value: 20},
+		{Name: "http_requests_total_5xx", Type: "counter", Value: 5},
+		{Name: "http_request_errors_total", Type: "counter", Value: 25},
+	}
+	o := cardOptions{HTTPView: httpViewTotals}
+	cards := buildCardsOpts(snaps, o)
+
+	// (a) The caller metric renders as its own card.
+	var callerCard bool
+	for i := range cards {
+		if cards[i].Snapshot.Name == "wings_requests_total" {
+			callerCard = true
+			break
+		}
+	}
+	if !callerCard {
+		t.Fatal("wings_requests_total has no card of its own — the substring filter still hides it")
+	}
+
+	// (b) The HTTP card's total is the module's class sum alone; the caller
+	// metric's value (and the stale labeled parent) stays out.
+	var httpCard *metricCard
+	for i := range cards {
+		if cards[i].View == "http" {
+			httpCard = &cards[i]
+			break
+		}
+	}
+	if httpCard == nil {
+		t.Fatal("HTTP status card missing")
+	}
+	if got, want := httpCard.DisplayValue, fmtInt(185); got != want {
+		t.Errorf("totalHTTP = %q, want %q (class sum 150+10+20+5; caller value and stale parent excluded)", got, want)
+	}
+	totals := buildHTTPCardView(snaps, httpViewTotals)
+	if len(totals) != 1 {
+		t.Fatalf("buildHTTPCardView = %+v, want one card", totals)
+	}
+	// The HTTP card is prepended to the grid, so the caller card follows it.
+	if len(cards) < 2 || cards[1].Snapshot.Name != "wings_requests_total" {
+		t.Errorf("card grid = %+v, want the HTTP card first, wings_requests_total second", cardNames(cards))
+	}
+	for _, col := range totals[0].HTTPColumns {
+		if col.Label == "errors" && col.Value != 25 {
+			t.Errorf("errors column = %v, want 25", col.Value)
+		}
+	}
+
+	// (c) The module family still folds unchanged: breakdown columns carry
+	// the per-class counters under the class-sum total.
+	breakdown := buildHTTPCardView(snaps, httpViewBreakdown)
+	if len(breakdown) != 1 {
+		t.Fatalf("breakdown view = %+v, want one card", breakdown)
+	}
+	colMap := map[string]float64{}
+	for _, col := range breakdown[0].HTTPColumns {
+		colMap[col.Label] = col.Value
+	}
+	for label, want := range map[string]float64{"2xx": 150, "3xx": 10, "4xx": 20, "5xx": 5, "total": 185} {
+		if colMap[label] != want {
+			t.Errorf("%s = %v, want %v", label, colMap[label], want)
+		}
+	}
+	// Membership is exact in both directions: the vocabulary names match, a
+	// near-name does not.
+	if !isHTTPMetric("http_requests_total_2xx") || isHTTPMetric("wings_requests_total") || isHTTPMetric("httpx_requests_total") {
+		t.Error("isHTTPMetric is not exact membership")
+	}
+}
+
+// cardNames lists a card slice's metric names for compact failure output.
+func cardNames(cards []metricCard) []string {
+	out := make([]string, 0, len(cards))
+	for _, c := range cards {
+		out = append(out, c.Snapshot.Name)
+	}
+	return out
+}
+
+// The aggregation/downsampling selector is the module's server vocabulary:
+// avg,sum,min,max,p95,p99 accepted on both history consumers, anything else
+// a 400. The history fold and the export fold agree on a same-named window,
+// and the header dropdown plus the client fold picker carry exactly that
+// vocabulary.
+func TestMetricsHistoryAggregationSelector(t *testing.T) {
+	r := newTestRegistry(t, DefaultConfig())
+	// The header-dropdown assertions render the page; renderDashboard owns
+	// the registry's start/stop lifecycle.
+	body := renderDashboard(t, r)
+
+	r.Record("agg_metric", 1)
+	r.Record("agg_metric", 3)
+	waitForDrain(r)
+
+	hist := r.HistoryHTTPHandler()
+	for _, agg := range []string{"avg", "sum", "min", "max", "p95", "p99"} {
+		req := httptest.NewRequest("GET", "/history?name=agg_metric&duration=1h&agg="+agg, nil)
+		rec := httptest.NewRecorder()
+		hist.ServeHTTP(rec, req)
+		if rec.Code != 200 {
+			t.Fatalf("agg %s: status = %d, want 200", agg, rec.Code)
+		}
+	}
+	req := httptest.NewRequest("GET", "/history?name=agg_metric&duration=1h&agg=median", nil)
+	rec := httptest.NewRecorder()
+	hist.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("unknown agg: status = %d, want 400", rec.Code)
+	}
+	if got, want := strings.TrimSpace(rec.Body.String()), "invalid agg; use avg,sum,min,max,p95,p99"; got != want {
+		t.Errorf("unknown agg body = %q, want %q", got, want)
+	}
+
+	// A folded window carries the aggregator's stats: min/max bound the
+	// samples, avg sits between them. The default (no agg param) is avg.
+	series := r.HistoryAgg("agg_metric", time.Hour, "avg")
+	if len(series.Points) == 0 {
+		t.Fatal("HistoryAgg returned no points")
+	}
+	p := series.Points[len(series.Points)-1]
+	if p.Min > p.V || p.V > p.Max {
+		t.Errorf("folded point = min %v avg %v max %v, want min ≤ avg ≤ max", p.Min, p.V, p.Max)
+	}
+	if s := r.History("agg_metric", time.Hour); len(s.Points) == 0 {
+		t.Error("History (the default fold) returned no points")
+	}
+	if s := r.HistoryAgg("agg_metric", time.Hour, "sum"); len(s.Points) == 0 {
+		t.Error("sum fold returned no points")
+	}
+
+	// The export endpoint shares the vocabulary: unknown agg is a 400 there
+	// too, and the header dropdown offers exactly the six choices.
+	export := r.metricsExportHandler()
+	req = httptest.NewRequest("GET", "/export?names=agg_metric&duration=1h&agg=median", nil)
+	rec = httptest.NewRecorder()
+	export.ServeHTTP(rec, req)
+	if rec.Code != http.StatusBadRequest {
+		t.Errorf("export unknown agg: status = %d, want 400", rec.Code)
+	}
+	window := markupWindow(body, `id="agg-select"`, "</select>")
+	if window == "" {
+		t.Fatal("aggregation dropdown missing from the dashboard header")
+	}
+	for _, agg := range []string{"avg", "sum", "min", "max", "p95", "p99"} {
+		if !strings.Contains(window, `<option value="`+agg+`">`) {
+			t.Errorf("aggregation dropdown missing option %s", agg)
+		}
+	}
+	// The label-filter surface is exact-name search: the client filters on
+	// the card's metric name (data-metric), never a substring vocabulary.
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function applyFilter()",
+		`el.dataset.metric.toLowerCase().indexOf(q) >= 0`,
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing exact-name label filter wiring: %s", frag)
+		}
+	}
+}
+
+// Panel data export: /metrics/export serves the named metrics' roll-up
+// history as JSON (default) and CSV (?format=csv) with a download
+// disposition; names parse as a comma list with whitespace, unknown names
+// yield named empty series, and missing names or an invalid window are
+// rejected. The panel menu buttons exist for all three formats.
+func TestMetricsExportHandlerFormats(t *testing.T) {
+	r := newTestRegistry(t, DefaultConfig())
+	ctx, cancel := context.WithCancel(context.Background())
+	r.Start(ctx)
+	defer func() { cancel(); r.Close() }()
+
+	r.Record("export_metric", 7)
+	waitForDrain(r)
+
+	export := r.metricsExportHandler()
+
+	// JSON is the default body: one series per requested name.
+	req := httptest.NewRequest("GET", "/export?names=export_metric,ghost_metric&duration=1h", nil)
+	rec := httptest.NewRecorder()
+	export.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("json: status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "application/json") {
+		t.Errorf("json content-type = %q", ct)
+	}
+	var series []HistorySeries
+	if err := json.Unmarshal(rec.Body.Bytes(), &series); err != nil {
+		t.Fatalf("json: body is not a series array: %v", err)
+	}
+	if len(series) != 2 || series[0].Name != "export_metric" || series[1].Name != "ghost_metric" {
+		t.Fatalf("json series = %+v, want export_metric + named ghost", series)
+	}
+	if len(series[0].Points) == 0 {
+		t.Error("json: recorded metric exported no points")
+	}
+	if len(series[1].Points) != 0 {
+		t.Error("json: unknown metric exported points")
+	}
+
+	// CSV carries the header row and one row per point.
+	req = httptest.NewRequest("GET", "/export?names=export_metric&duration=1h&format=csv", nil)
+	rec = httptest.NewRecorder()
+	export.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("csv: status = %d, body %s", rec.Code, rec.Body.String())
+	}
+	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/csv") {
+		t.Errorf("csv content-type = %q", ct)
+	}
+	if cd := rec.Header().Get("Content-Disposition"); !strings.Contains(cd, "attachment") {
+		t.Errorf("csv content-disposition = %q, want attachment", cd)
+	}
+	lines := strings.Split(strings.TrimSpace(rec.Body.String()), "\r\n")
+	if lines[0] != "metric,timestamp,value" {
+		t.Errorf("csv header = %q", lines[0])
+	}
+	if len(lines) < 2 {
+		t.Error("csv carries no data rows")
+	}
+	// Identifier-like names carry no quoting (RFC 4180 quoting applies only
+	// to fields with , " or newline): row = name,unix,value.
+	if len(strings.Split(lines[1], ",")) != 3 || !strings.HasPrefix(lines[1], "export_metric,") {
+		t.Errorf("csv data row = %q, want export_metric,<unix>,<value>", lines[1])
+	}
+
+	// Error paths.
+	for _, tc := range []struct{ url, want string }{
+		{"/export?duration=1h", "missing ?names= parameter"},
+		{"/export?names=export_metric&duration=bad", "invalid duration"},
+	} {
+		req := httptest.NewRequest("GET", tc.url, nil)
+		rec := httptest.NewRecorder()
+		export.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Errorf("%s: status = %d, want 400", tc.url, rec.Code)
+		}
+		if got := strings.TrimSpace(rec.Body.String()); !strings.Contains(got, tc.want) {
+			t.Errorf("%s: body = %q, want it to mention %q", tc.url, got, tc.want)
+		}
+	}
+
+	// The panel menu offers csv/json/png downloads and resolves the panel's
+	// series list from its slot.
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function panelExportRow()",
+		"['csv', 'json', 'png'].map", // one export-item button per format
+		`class="export-item" onclick="exportPanelFrom(this,`,
+		"class=\"export-menu\" hidden",
+		"function exportPanelFrom(btn, format)",
+		"function exportPanel(name, format)",
+		"'/metrics/export?names='",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing panel export wiring: %s", frag)
+		}
+	}
+}
+
+// The dashboard header carries the zeroed-collapse toggle next to the
+// aggregation selector; flipping it persists the choice and re-renders the
+// pinned panels, folding zeroed/empty and absent panels into the compact
+// "zeroed" band (a 0-value snapshot or a missing one under the collapse —
+// never the raw "no data" placeholder).
+func TestDashboardZeroedCollapseWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+	if !strings.Contains(body, `id="zeroed-toggle"`) ||
+		!strings.Contains(body, `onchange="setZeroedCollapsed(this.checked)"`) {
+		t.Error("dashboard header missing the collapse-zeroed toggle")
+	}
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function zeroedCollapsed()",
+		"localStorage.getItem('golens.zeroed')",
+		"function setZeroedCollapsed(on)",
+		"localStorage.setItem('golens.zeroed'",
+		"renderPinned()",
+		"zeroed-inline",
+		"zeroed-tag",
+		// The absent-pin state under the toggle: a clean no-data body, and
+		// auto_expire panels drop instead of rendering.
+		"'<div class=\"pin-missing\">no data</div>'",
+		"panel.auto_expire",
+		"unpinMetric(name)",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing zeroed-collapse/no-data wiring: %s", frag)
+		}
+	}
+	css := staticAsset(t, r, "styles.css")
+	for _, frag := range []string{".zeroed-inline", ".zeroed-tag", ".pin-zeroed", ".pin-missing"} {
+		if !strings.Contains(css, frag) {
+			t.Errorf("styles.css missing zeroed-collapse style: %s", frag)
+		}
+	}
+}
+
+// Multi-series panels render one chart with a shared interactive legend: the
+// slot merges the card with the legend for every named series, legend items
+// toggle their series' visibility (session-scoped), double-click shows all,
+// and the hidden set redraws the panel's charts from one batch history fetch
+// covering the whole series list. The legend is absent from single-series
+// panels.
+func TestDashboardMultiSeriesLegendWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function seriesNamesFor(p)",
+		"function multiSeriesLegend(name, seriesNames)",
+		"function toggleSeries(el, panelName, metricName)",
+		"function showAllSeries(panelName)",
+		"function redrawPanelCharts(panelName)",
+		"sessionStorage.getItem('golens.hidden-series')",
+		"'multi:' + panelName + '|' + names.join(',') + '|' + qs",
+		"/metrics/history?names=' + encodeURIComponent(g.names.join(','))",
+		"function drawPanelSeries(c, panelName, names, batch)",
+		// The pin-slot "+ series" dropdown builds the multi-target panel.
+		"pin-add-series",
+		"function addPanelSeries(sel)",
+		"function removePanelSeries(name, metric)",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing multi-series legend wiring: %s", frag)
+		}
+	}
+	// The legend renders only when a panel names more than one series.
+	if !strings.Contains(js, "seriesNames.length > 1) html = html + multiSeriesLegend(name, seriesNames)") {
+		t.Error("multi-series legend not gated on the series count")
+	}
+	css := staticAsset(t, r, "styles.css")
+	for _, frag := range []string{".series-legend", ".legend-item", ".legend-swatch", ".legend-item.legend-off"} {
+		if !strings.Contains(css, frag) {
+			t.Errorf("styles.css missing legend style: %s", frag)
+		}
+	}
+}
+
+// Charts in one section share the hover: a crosshair move on one canvas
+// redraws the band's other charts at the same timestamp (guarded against
+// ping-pong), and dragging across a canvas zooms into the dragged window
+// (double-click resets; edit-mode drags never brush).
+func TestDashboardCrosshairAndBrushZoomWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function syncCrosshairs(src)",
+		"c._syncGuard = true;",
+		"c._hoverT = best.t;",
+		"function brushMove(e)",
+		"var brushCanvas = null;",
+		"c._zoom = { t0: Math.round(t0), t1: Math.round(t1) };",
+		"c._zoom = null;",
+		"if (editMode()) return; // edit-mode drags move cards, they never brush",
+		// A stale zoom (all series outside the brushed window) drops instead
+		// of drawing an empty chart.
+		"if (!series.some(function (s) { return s.points.length; })) zoom = null;",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing crosshair/brush wiring: %s", frag)
+		}
+	}
+}
+
+// The interactive legend carries per-series summary stats: min / max /
+// <agg> / last, matching by series name (hidden series report "hidden",
+// empty ones "no data") — never by position.
+func TestDashboardLegendStatsWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function drawPanelStats(canvas, series)",
+		"var agg = canvas._agg || 'avg';",
+		"var name = item.getAttribute('data-series');",
+		"stats = 'hidden';",
+		"stats = 'no data';",
+		"' / ' + agg + ' ' + fmtCount(aggVal) + ' / last '",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing legend-stats wiring: %s", frag)
+		}
+	}
+}
+
+// Per-panel units, log scale, and thresholds reach the chart draw: the
+// pinned slot renders the unit/log/warn/crit chips and the draw options bag
+// carries the y-axis formatter, the log flag, and the warn/crit reference
+// lines.
+func TestDashboardUnitsThresholdsWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+	js := staticAsset(t, r, "dashboard.js")
+	for _, frag := range []string{
+		"function chartOptsFor(panelName, canvas)",
+		"fmtY: unitFormatter(p.unit)",
+		"logScale: p.scale === 'log'",
+		"thresholds: [p.warn_threshold, p.crit_threshold]",
+		"function unitFormatter(unit)",
+		"case 'bytes': return fmtBytes;",
+		"case 'percent': return function (v) { return fmtCount(v) + '%'; };",
+		"case 'currency': return function (v) { return '$' + fmtCount(v); };",
+		"panel.unit || panel.scale || panel.warn_threshold !== undefined || panel.crit_threshold !== undefined",
+		`'<span class="chip chip-warn">warn ' + panel.warn_threshold + '</span>'`,
+		`'<span class="chip chip-crit">crit ' + panel.crit_threshold + '</span>'`,
+	} {
+		if strings.Contains(body, frag) {
+			continue
+		}
+		if !strings.Contains(js, frag) {
+			t.Errorf("missing units/thresholds wiring: %s", frag)
+		}
+	}
+	css := staticAsset(t, r, "styles.css")
+	for _, frag := range []string{".chip-warn", ".chip-crit"} {
+		if !strings.Contains(css, frag) {
+			t.Errorf("styles.css missing threshold chip style: %s", frag)
+		}
+	}
+}
+
+// Annotations: the page bootstrap carries alert-firing timestamps per metric
+// (window.GoLensConfig.annotations), the chart draw resolves each canvas's
+// markers by metric name, and the draw options read them back.
+func TestDashboardAnnotationsWiring(t *testing.T) {
+	r := newConfigRegistry(t, DefaultConfig())
+	body := renderDashboard(t, r)
+	js := staticAsset(t, r, "dashboard.js")
+	if !strings.Contains(body, "window.GoLensConfig") || !strings.Contains(body, "annotations: ") {
+		t.Error("dashboard bootstrap missing the annotations payload") // window.GoLensConfig = { …, annotations: {{.Annotations}} }
+	}
+	for _, frag := range []string{
+		"function annotationsFor(name)",
+		"GoLensConfig.annotations",
+		"c._annotations = annotationsFor(g.name);",
+		"annotations: canvas ? canvas._annotations || [] : []",
+	} {
+		if !strings.Contains(js, frag) {
+			t.Errorf("dashboard.js missing annotations wiring: %s", frag)
+		}
+	}
+}
